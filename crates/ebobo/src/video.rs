@@ -391,22 +391,33 @@ impl Video {
         }
         let size = layers.size();
         let dest = dest_rect(self.screen, out.0, out.1, size.0, size.1);
-        self.ui
-            .update(None, &layers.ui[..(W * H * 4) as usize], (W * 4) as usize)
-            .map_err(|e| e.to_string())?;
+        // During ordinary gameplay the overlay is entirely clear. Check the finished
+        // pixels, not menu visibility: even one HUD pixel or toast must still show.
+        let pixels = &layers.ui[..(W * H * 4) as usize];
+        const CLEAR_ROW: [u8; (W * 4) as usize] = [0; (W * 4) as usize];
+        let overlay = layers.game.is_none() || pixels.chunks_exact(CLEAR_ROW.len()).any(|row| row != CLEAR_ROW);
+        if overlay {
+            self.ui.update(None, pixels, (W * 4) as usize).map_err(|e| e.to_string())?;
+        }
         if let Some(g) = layers.game {
             self.upload_game(g)?;
         }
         self.tick += 1;
         self.sync_pictures(layers.placed, layers.pictures);
-        let composed = self.targets && self.draw_source(dest, layers.game, size, layers.placed);
+        // With no postprocessing or intermediate scaling, the same layer draws can
+        // go straight to the output. Keep artwork on its original compositing path.
+        let ambient = ambient_wanted(self.ambient, layers.game.is_some(), dest, out);
+        let direct = self.effect == Effect::Off && !ambient && layers.placed.is_empty()
+            && (!overlay || prescale(dest.width(), dest.height(), W, H) == 1)
+            && layers.game.is_none_or(|g| g.scale > 1 || prescale(dest.width(), dest.height(), size.0, size.1) == 1);
+        let composed = self.targets && !direct && self.draw_source(dest, layers.game, size, layers.placed, overlay);
         let power = self.power.and_then(|t| crt::power_on(t.elapsed().as_secs_f32() * 1000.0));
         if power.is_none() {
             self.power = None;
         }
         let fx_on = composed && self.effect != Effect::Off;
         // A tube that is still switching on lights nothing around it yet.
-        let ambient = composed && power.is_none() && ambient_wanted(self.ambient, layers.game.is_some(), dest, out);
+        let ambient = composed && power.is_none() && ambient;
         let blurred = (fx_on || ambient) && self.draw_blur(size, ambient);
         let fx = fx_on && blurred && self.draw_fx(dest, size);
         let ambient = ambient && blurred;
@@ -433,8 +444,7 @@ impl Video {
                     source.set_blend_mode(BlendMode::None);
                     c.copy(source, None, dest)?
                 }
-                // No render targets: the layers straight to the output, nearest.
-                (None, None) => draw_layers(c, dest, game.as_deref_mut(), ui, layers.placed, pics, *tick)?,
+                (None, None) => draw_layers(c, dest, game.as_deref_mut(), overlay.then_some(&mut *ui), layers.placed, pics, *tick)?,
             }
             if let Some((open, flash)) = power {
                 draw_power(c, dest, open, flash)?;
@@ -520,8 +530,8 @@ impl Video {
 
     /// Composes the source picture for `dest` (game, pictures, interface); false when render
     /// targets fail (then the layers are drawn straight to the output).
-    fn draw_source(&mut self, dest: Rect, game: Option<&GameFrame>, size: (u32, u32), placed: &[Placed]) -> bool {
-        match self.try_source(dest, game, size, placed) {
+    fn draw_source(&mut self, dest: Rect, game: Option<&GameFrame>, size: (u32, u32), placed: &[Placed], overlay: bool) -> bool {
+        match self.try_source(dest, game, size, placed, overlay) {
             Ok(()) => true,
             Err(e) => {
                 eprintln!("ebobo: no render target ({e}), using nearest scaling");
@@ -531,7 +541,7 @@ impl Video {
         }
     }
 
-    fn try_source(&mut self, dest: Rect, game: Option<&GameFrame>, size: (u32, u32), placed: &[Placed]) -> Result<(), String> {
+    fn try_source(&mut self, dest: Rect, game: Option<&GameFrame>, size: (u32, u32), placed: &[Placed], overlay: bool) -> Result<(), String> {
         let (dw, dh) = (dest.width(), dest.height());
         let Video { canvas, _creator: creator, ui, game: game_tex, ui_pre, game_pre, source, pics, tick, .. } = self;
         let mut game_src: Option<&mut Texture> = None;
@@ -541,8 +551,12 @@ impl Video {
             let k = if g.scale > 1 { 1 } else { prescale(dw, dh, size.0, size.1) };
             game_src = Some(if k > 1 { prescale_into(canvas, creator, game_pre, texture, size, k)? } else { texture });
         }
-        let k = prescale(dw, dh, W, H);
-        let ui_src = if k > 1 { prescale_into(canvas, creator, ui_pre, ui, (W, H), k)? } else { ui };
+        let ui_src = if overlay {
+            let k = prescale(dw, dh, W, H);
+            Some(if k > 1 { prescale_into(canvas, creator, ui_pre, ui, (W, H), k)? } else { ui })
+        } else {
+            None
+        };
         if source.as_ref().map(|(_, w, h)| (*w, *h)) != Some((dw, dh)) {
             // Linear: the glow copy is a downscale of it; everything else copies it 1:1.
             let made = make_target(creator, dw, dh, true)?;
@@ -860,7 +874,7 @@ fn draw_layers(
     c: &mut WindowCanvas,
     at: Rect,
     game: Option<&mut Texture>,
-    ui: &mut Texture,
+    ui: Option<&mut Texture>,
     placed: &[Placed],
     pics: &mut [Pic],
     tick: u64,
@@ -875,8 +889,11 @@ fn draw_layers(
         c.set_blend_mode(BlendMode::None);
         drawn?;
     }
-    ui.set_blend_mode(BlendMode::Blend);
-    c.copy(ui, None, at)
+    if let Some(ui) = ui {
+        ui.set_blend_mode(BlendMode::Blend);
+        c.copy(ui, None, at)?;
+    }
+    Ok(())
 }
 
 /// The pictures of `draw_layers`; leaves the clip rectangle set.

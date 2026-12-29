@@ -1678,6 +1678,21 @@ fn session_saves_off_saves_nothing() {
 }
 
 #[test]
+fn session_rejects_delay_that_would_overflow_input_queue() {
+    let (host, _guest) = direct_pair();
+    let result = NetSession::new(host.into_link(), &[PeerId(0), PeerId(1)], usize::MAX, false, 60, None, SavePolicy::Off);
+    assert!(matches!(result, Err(NetError::Io(message)) if message.contains("input delay")));
+}
+
+#[test]
+fn session_off_does_not_offer_start_state_as_a_load_slot() {
+    let (host, _guest) = direct_pair();
+    let Some(console) = nes() else { return };
+    let session = NetSession::new(host.into_link(), &[PeerId(0), PeerId(1)], 2, false, 60, Some(console.snapshot()), SavePolicy::Off).unwrap();
+    assert!(!session.has_save());
+}
+
+#[test]
 fn session_checkpoint_expiry_and_pal_rewind() {
     let (mut host, _guest) = direct_pair();
     let Some(mut console) = nes() else { return };

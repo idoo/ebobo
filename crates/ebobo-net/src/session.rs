@@ -178,6 +178,10 @@ const RTT_SAMPLE_EVERY: Duration = Duration::from_millis(200);
 /// Adaptive input delay bounds, as `auto_input_delay`.
 const DELAY_MIN: usize = 1;
 const DELAY_MAX: usize = 6;
+/// Leave room in GGRS's 128-input queue for prediction and delayed confirmation.
+/// Manual delays may exceed the adaptive range.
+const MAX_INITIAL_DELAY: usize = 64;
+const CHECKSUM_INTERVAL: i32 = 60;
 /// Raise quickly: a target above the delay means the link got slower than the delay plans for.
 const DELAY_RAISE_AFTER: Duration = Duration::from_secs(1);
 /// Lower slowly: a short calm spell on a jittery link must not trade a frame of lag for rollbacks.
@@ -296,6 +300,8 @@ pub struct NetSession {
     recent: RecentTicks,
     /// GGRS frame the next `AdvanceFrame` simulates (turbo phase).
     sim_frame: i32,
+    /// GGRS repeats the current save on stalls and twice at frame zero.
+    last_snapshot_frame: Option<i32>,
     /// Smoothed RTT per handle; the local one stays empty.
     rtt: Vec<RttEstimator>,
     rtt_sampled: Option<Instant>,
@@ -370,7 +376,9 @@ impl NetSession {
     ) -> Result<NetSession, NetError> {
         let mut session =
             NetSession::with_tuning(link, slots, input_delay, delay_auto, fps, saves, max_prediction(slots.len()), DISCONNECT_TIMEOUT, DISCONNECT_NOTIFY)?;
-        session.saves.extend(shared_save.map(|state| SaveRecord { frame: START_FRAME, slot: 0, state }));
+        if saves != SavePolicy::Off {
+            session.saves.extend(shared_save.map(|state| SaveRecord { frame: START_FRAME, slot: 0, state }));
+        }
         Ok(session)
     }
 
@@ -388,12 +396,15 @@ impl NetSession {
     ) -> Result<NetSession, NetError> {
         let me = link.me();
         let host = link.host_id();
+        if slots.len() > crate::MAX_PLAYERS {
+            return Err(NetError::Io(format!("{} players, at most {}", slots.len(), crate::MAX_PLAYERS)));
+        }
+        if input_delay > MAX_INITIAL_DELAY {
+            return Err(NetError::Io(format!("input delay {input_delay} exceeds {MAX_INITIAL_DELAY} frames")));
+        }
         let locals: Vec<usize> = (0..slots.len()).filter(|&h| slots[h] == me).collect();
         if locals.is_empty() {
             return Err(NetError::Io(format!("local peer {me:?} has no slot")));
-        }
-        if slots.len() > crate::MAX_PLAYERS {
-            return Err(NetError::Io(format!("{} players, at most {}", slots.len(), crate::MAX_PLAYERS)));
         }
         let mut builder = SessionBuilder::<EboboConfig>::new()
             .with_num_players(slots.len())
@@ -402,7 +413,8 @@ impl NetSession {
             .with_max_prediction_window(max_prediction)
             .with_fps(fps)
             .map_err(io)?
-            .with_desync_detection_mode(DesyncDetection::On { interval: 60 })
+            .with_sparse_saving_mode(false)
+            .with_desync_detection_mode(DesyncDetection::On { interval: CHECKSUM_INTERVAL as u32 })
             .with_disconnect_timeout(disconnect_timeout)
             .with_disconnect_notify_delay(notify_delay);
         for (handle, &peer) in slots.iter().enumerate() {
@@ -428,6 +440,7 @@ impl NetSession {
             last_rollback: 0,
             recent: RecentTicks::default(),
             sim_frame: 0,
+            last_snapshot_frame: None,
             rtt: vec![RttEstimator::default(); slots.len()],
             rtt_sampled: None,
             gone: vec![false; slots.len()],
@@ -460,8 +473,8 @@ impl NetSession {
 
     /// The first handle of every remote peer, in controller order. A peer's handles share one
     /// GGRS endpoint, so its link is measured once, through this handle.
-    fn remote_peers(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.slots.len()).filter(|&h| self.slots[h] != self.me && !self.slots[..h].contains(&self.slots[h]))
+    fn remote_peers(slots: &[PeerId], me: PeerId) -> impl Iterator<Item = usize> + '_ {
+        (0..slots.len()).filter(move |&h| slots[h] != me && !slots[..h].contains(&slots[h]))
     }
 
     /// Marks every handle of `peer` as gone.
@@ -590,9 +603,7 @@ impl NetSession {
             self.link.borrow_mut().as_mut().map(|l| (l.take_knocks(), l.take_regroup())).unwrap_or_default();
         // A route that comes up for a device still in the game is not a newcomer.
         let playing = |peer: PeerId| self.slots.iter().zip(&self.gone).any(|(p, gone)| *p == peer && !gone);
-        let knocks: Vec<NetEvent> =
-            knocks.into_iter().filter(|p| !playing(*p)).map(|peer| NetEvent::Knock { peer }).collect();
-        self.pending.extend(knocks);
+        self.pending.extend(knocks.into_iter().filter(|p| !playing(*p)).map(|peer| NetEvent::Knock { peer }));
         if regroup {
             self.pending.push(NetEvent::Regroup);
         }
@@ -605,7 +616,7 @@ impl NetSession {
             return;
         }
         self.rtt_sampled = Some(now);
-        for handle in self.remote_peers().filter(|&h| !self.gone[h]).collect::<Vec<_>>() {
+        for handle in Self::remote_peers(&self.slots, self.me).filter(|&h| !self.gone[h]) {
             // `NotEnoughData` during the first second.
             if let Ok(n) = self.ggrs.network_stats(handle) {
                 self.rtt[handle].add_sample(n.ping as f64);
@@ -616,8 +627,7 @@ impl NetSession {
     /// In-game delay target: `auto_input_delay` of the worst warm remote link; `None` while no
     /// link is warm.
     fn delay_target(&self) -> Option<usize> {
-        let worst = self
-            .remote_peers()
+        let worst = Self::remote_peers(&self.slots, self.me)
             .filter(|&h| !self.gone[h] && self.rtt[h].is_warm())
             .filter_map(|h| self.rtt[h].delay_rtt())
             .reduce(f64::max)?;
@@ -672,17 +682,24 @@ impl NetSession {
         for request in requests {
             match request {
                 GgrsRequest::SaveGameState { cell, frame } => {
-                    let hash = console.state_hash();
+                    if self.last_snapshot_frame == Some(frame) {
+                        continue;
+                    }
+                    // Dense saving keeps every unconfirmed frame in the GGRS ring.
+                    // Its first checksum is at `interval`, then every interval thereafter.
+                    let checksum = (frame > 0 && frame % CHECKSUM_INTERVAL == 0).then(|| console.state_hash());
                     #[cfg(test)]
                     if frame == self.probe.0 {
-                        self.probe.1 = Some(hash);
+                        self.probe.1 = Some(checksum.unwrap_or_else(|| console.state_hash()));
                     }
-                    cell.save(frame, Some(console.snapshot()), Some(hash as u128));
+                    cell.save(frame, Some(console.snapshot()), checksum.map(u128::from));
+                    self.last_snapshot_frame = Some(frame);
                     self.sim_frame = frame;
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
-                    let snapshot = cell.load().expect("ggrs asked to load a state it never saved");
+                    let snapshot = cell.data().expect("ggrs asked to load a state it never saved");
                     console.restore(&snapshot);
+                    self.last_snapshot_frame = None;
                     self.sim_frame = frame;
                     // What was recorded for the frames about to be re-simulated is void.
                     self.saves.retain(|s| s.frame < frame);
@@ -777,6 +794,9 @@ impl NetSession {
         let forced = self.force_delay.take().inspect(|&d| self.delay.delay = d);
         #[cfg(not(test))]
         let forced = None;
+        if !self.delay.auto && forced.is_none() {
+            return Ok(());
+        }
         let target = self.delay_target();
         let Some(delay) = forced.or_else(|| self.delay.update(target, now)) else { return Ok(()) };
         self.drops += old.saturating_sub(delay) as u32;
@@ -818,8 +838,7 @@ impl NetSession {
         let link = self.link.borrow();
         let sent = self.sent.borrow();
         let secs = self.started.elapsed().as_secs_f64().max(1.0);
-        let peers = self
-            .remote_peers()
+        let peers = Self::remote_peers(&self.slots, self.me)
             .map(|slot| {
                 let peer = self.slots[slot];
                 let route = link.as_ref().and_then(|l| l.route_kind(peer));

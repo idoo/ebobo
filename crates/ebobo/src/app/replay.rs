@@ -45,7 +45,7 @@ struct Raw {
     id: u64,
     source: Size,
     target: Size,
-    rgba: Vec<u8>,
+    rgba: Arc<Vec<u8>>,
 }
 
 // There are exactly IN_FLIGHT buffers, counting both channels and the one being encoded.
@@ -53,7 +53,9 @@ struct Raw {
 struct Worker {
     tx: mpsc::Sender<Raw>,
     rx: mpsc::Receiver<(Raw, Result<Picture, String>)>,
-    free: Vec<Vec<u8>>,
+    free: Vec<Arc<Vec<u8>>>,
+    // Share the last accepted input even while the encoder is reading it.
+    latest: Option<(Size, Arc<Vec<u8>>)>,
 }
 
 impl Worker {
@@ -70,7 +72,8 @@ impl Worker {
                 }
             }
         }).map_err(|e| e.to_string())?;
-        Ok(Self { tx, rx, free: vec![Vec::new(); IN_FLIGHT] })
+        let free = (0..IN_FLIGHT).map(|_| Arc::new(Vec::new())).collect();
+        Ok(Self { tx, rx, free, latest: None })
     }
 }
 
@@ -159,6 +162,9 @@ impl Replay {
         self.history.slots.clear();
         self.history.previous = None;
         self.history.size = (0, 0);
+        if let Some(worker) = &mut self.worker {
+            worker.latest = None;
+        }
         self.elapsed = Duration::ZERO;
         self.samples.clear();
         self.error = None;
@@ -170,8 +176,26 @@ impl Replay {
 
     fn collect(&mut self) {
         let Some(worker) = &mut self.worker else { return };
-        while let Ok((raw, result)) = worker.rx.try_recv() {
+        loop {
+            let (raw, result) = match worker.rx.try_recv() {
+                Ok(reply) => reply,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    self.error = Some("Replay encoder stopped".into());
+                    return;
+                }
+            };
+            // Ignore failures from before reset, and retry a static picture if its
+            // original slot aged out while the encoder was stalled.
+            let expired = self.history.next - raw.id > self.history.slots.len() as u64;
+            if expired && worker.latest.as_ref().is_some_and(|(_, buf)| Arc::ptr_eq(buf, &raw.rgba)) {
+                worker.latest = None;
+            }
             worker.free.push(raw.rgba);
+            if expired {
+                continue;
+            }
             match result {
                 Ok(picture) => self.history.complete(raw.id, picture),
                 Err(err) => self.error = Some(err),
@@ -184,20 +208,34 @@ impl Replay {
     }
 
     fn capture_at(&mut self, now: Instant, rgba: &[u8], source: Size, samples: &[f32]) {
+        if self.error.is_some() {
+            return;
+        }
         let Some(last) = self.last.replace(now) else { return };
         // Ignore time asleep. During ordinary hitches preserve elapsed time, repeating the
         // previous picture for missed ticks, without catching up on a stack of encodes.
-        self.elapsed += now.duration_since(last).min(Duration::from_millis(250));
-        // Keep stereo pairs together. Bound the backlog even in fast-forward or after rollback.
-        let recent = &samples[samples.len().saturating_sub(PCM_BYTES)..];
-        self.samples.extend(recent.iter().map(|v| (v * 32768.0) as i16));
-        if self.samples.len() > PCM_BYTES {
-            self.samples.drain(..self.samples.len() - PCM_BYTES);
+        let gap = now.duration_since(last);
+        let resumed = gap > Duration::from_millis(250);
+        if resumed {
+            self.elapsed = PERIOD;
+            self.samples.clear();
+        } else {
+            self.elapsed += gap;
         }
-        if self.elapsed < PERIOD || self.error.is_some() {
+        // Keep stereo pairs together. Trim before extending, retaining at most two ticks.
+        let samples = &samples[..samples.len() & !1];
+        let limit = if resumed { PCM_BYTES / 2 } else { PCM_BYTES };
+        let recent = &samples[samples.len().saturating_sub(limit)..];
+        let excess = (self.samples.len() + recent.len()).saturating_sub(PCM_BYTES);
+        self.samples.drain(..excess);
+        self.samples.extend(recent.iter().map(|v| (v * 32768.0) as i16));
+        if self.elapsed < PERIOD {
             return;
         }
         self.collect();
+        if self.error.is_some() {
+            return;
+        }
         if self.worker.is_none() {
             match Worker::new() {
                 Ok(worker) => self.worker = Some(worker),
@@ -223,9 +261,18 @@ impl Replay {
             }
         };
         let worker = self.worker.as_mut().unwrap();
-        let Some(mut buf) = worker.free.pop() else { return };
-        buf.clear();
-        buf.extend_from_slice(&rgba[..(source.0 * source.1 * 4) as usize]);
+        let rgba = &rgba[..(source.0 * source.1 * 4) as usize];
+        if worker.free.is_empty() || worker.latest.as_ref().is_some_and(|(size, last)| {
+            *size == source && last.as_slice() == rgba
+        }) {
+            return;
+        }
+        let mut buf = worker.free.pop().unwrap();
+        worker.latest = None;
+        let pixels = Arc::make_mut(&mut buf);
+        pixels.clear();
+        pixels.extend_from_slice(rgba);
+        worker.latest = Some((source, buf.clone()));
         if worker.tx.send(Raw { id, source, target: self.history.size, rgba: buf }).is_err() {
             self.worker = None;
             self.error = Some("Replay encoder stopped".into());
@@ -280,8 +327,8 @@ impl Replay {
             return None;
         }
         let playback = self.playback.as_mut()?;
-        if playback.shown != Some(index) {
-            let jpeg = &playback.clip.frames[index].jpeg;
+        let jpeg = &playback.clip.frames[index].jpeg;
+        if !playback.shown.is_some_and(|shown| Arc::ptr_eq(&playback.clip.frames[shown].jpeg, jpeg)) {
             let mut decoder = jpeg_decoder::Decoder::new(jpeg.as_ref());
             let rgb = decoder.decode().ok()?;
             playback.rgba.clear();
@@ -313,8 +360,62 @@ mod tests {
     use super::*;
 
     fn solid(color: [u8; 4]) -> Picture {
-        let raw = Raw { id: 0, source: (16, 16), target: (16, 16), rgba: color.repeat(256) };
+        let raw = Raw { id: 0, source: (16, 16), target: (16, 16), rgba: Arc::new(color.repeat(256)) };
         encode(&raw, &mut Vec::new(), &mut Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn static_input_shares_pending_picture_but_not_sound_or_resolution() {
+        let (tx, input) = mpsc::channel();
+        let (output, rx) = mpsc::channel();
+        let free = (0..IN_FLIGHT).map(|_| Arc::new(Vec::new())).collect();
+        let mut replay = Replay::default();
+        let _ = replay.worker.insert(Worker { tx, rx, free, latest: None });
+        let start = Instant::now();
+        let pixels = [17; 8];
+        replay.capture_at(start, &pixels, (2, 1), &[]);
+        replay.capture_at(start + PERIOD, &pixels, (2, 1), &[0.5, -0.5]);
+        replay.capture_at(start + PERIOD * 2, &pixels, (2, 1), &[-0.5, 0.5]);
+        let raw = input.try_recv().unwrap();
+        assert!(input.try_recv().is_err());
+        output.send((raw, Ok(Arc::from([1u8])))).unwrap();
+        replay.capture_at(start + PERIOD * 3, &pixels, (2, 1), &[]);
+        assert!(input.try_recv().is_err());
+        let clip = replay.history.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&clip.frames[0].jpeg, &clip.frames[2].jpeg));
+        assert_eq!(&clip.frames[0].pcm[..4], &[0, 64, 0, 192]);
+        assert_eq!(&clip.frames[1].pcm[..4], &[0, 192, 0, 64]);
+        replay.capture_at(start + PERIOD * 4, &pixels, (1, 2), &[]);
+        let old = input.try_recv().unwrap();
+        replay.reset();
+        output.send((old, Err("old game".into()))).unwrap();
+        replay.capture_at(start + PERIOD * 5, &pixels, (1, 2), &[]);
+        replay.capture_at(start + PERIOD * 6, &pixels, (1, 2), &[]);
+        assert_eq!(input.try_recv().unwrap().target, (1, 2));
+        drop(output);
+        replay.capture_at(start + PERIOD * 7, &pixels, (1, 2), &[]);
+        assert!(replay.error.is_some());
+        assert!(replay.worker.is_none());
+    }
+
+    #[test]
+    fn sleep_discards_stale_audio_without_losing_short_hitch_ticks() {
+        let mut replay = Replay::default();
+        let start = Instant::now();
+        let pixels = [0; 4];
+        replay.capture_at(start, &pixels, (1, 1), &[]);
+        let mut samples = vec![0.5; PCM_BYTES];
+        samples[PCM_BYTES / 2..].fill(-0.5);
+        replay.capture_at(start + PERIOD * 2, &pixels, (1, 1), &samples);
+        assert_eq!(replay.history.slots[0].1[1], 64);
+        assert_eq!(replay.history.slots[1].1[1], 192);
+        replay.capture_at(start + PERIOD * 2 + PERIOD / 2, &pixels, (1, 1), &[0.5, 0.5]);
+        let wake = start + Duration::from_secs(60);
+        replay.capture_at(wake, &pixels, (1, 1), &samples);
+        assert_eq!(replay.history.slots.len(), 3);
+        assert_eq!(replay.history.slots[2].1[1], 192);
+        replay.capture_at(wake + PERIOD, &pixels, (1, 1), &[]);
+        assert_eq!(replay.history.slots[3].1[1], 0);
     }
 
     #[test]

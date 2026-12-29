@@ -327,7 +327,13 @@ pub fn run(args: Vec<String>) -> i32 {
             break;
         }
         deadline = logic::next_deadline(deadline, Instant::now(), app.period());
-        wait_until(deadline, app.in_game(), || app.net_poll());
+        // Paused solo has no emulation or audio deadline. Netplay still runs under menus.
+        let precise = match &app.state {
+            State::Solo(_) => !app.away && !app.ui.is_visible(),
+            State::Net(_) => true,
+            _ => false,
+        };
+        wait_until(deadline, precise, || app.net_poll());
     }
     app.end_game();
     // Quitting with a downloaded update: install it (no relaunch) so the next start is current.
@@ -353,13 +359,21 @@ pub fn run(args: Vec<String>) -> i32 {
     0
 }
 
-/// Waits until `deadline`. In game: coarse sleep until ~1.5 ms before, then yield-spin for
-/// accurate pacing. In menus/lobby: one plain sleep (no busy CPU). `poll` returns whether it
+/// Waits until `deadline`. Active games sleep first, then yield-spin for accurate pacing.
+/// In menus/lobby: one plain sleep (no busy CPU). `poll` returns whether it
 /// wants to run again during the wait: while it does (netplay), the coarse sleep is cut into
 /// slices of at most 2 ms with a `poll` after each, so acks and ping replies leave at once;
-/// otherwise (solo) the coarse sleep is one piece.
+/// otherwise (solo) the coarse sleep needs no network slices.
 fn wait_until(deadline: Instant, precise: bool, mut poll: impl FnMut() -> bool) {
-    const SPIN: Duration = Duration::from_micros(1500);
+    // Keep the larger guard on platforms with coarse sleep granularity. On macOS and
+    // Linux split off a short final sleep so timer coalescing on a long wait still has
+    // the original 1.5 ms of slack.
+    const GUARD: Duration = Duration::from_micros(1500);
+    const SPIN: Duration = if cfg!(any(target_os = "macos", target_os = "linux")) {
+        Duration::from_micros(500)
+    } else {
+        GUARD
+    };
     const SLICE: Duration = Duration::from_millis(2);
     let mut sliced = precise && poll();
     loop {
@@ -373,11 +387,12 @@ fn wait_until(deadline: Instant, precise: bool, mut poll: impl FnMut() -> bool) 
             return;
         }
         if left > SPIN {
+            let sleep = left - if left > GUARD { GUARD } else { SPIN };
             if sliced {
-                thread::sleep((left - SPIN).min(SLICE));
+                thread::sleep(sleep.min(SLICE));
                 sliced = poll();
             } else {
-                thread::sleep(left - SPIN);
+                thread::sleep(sleep);
             }
         } else {
             thread::yield_now();
