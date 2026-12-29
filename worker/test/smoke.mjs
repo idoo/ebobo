@@ -9,7 +9,8 @@ const code = () => Array.from({ length: 5 }, () => ALPHA[Math.floor(Math.random(
 let failed = 0;
 const check = (name, ok, extra = "") => {
   if (!ok) failed++;
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? " — " + extra : ""}`);
+  const safe = extra.replace(/"secret":"[^"]*"/g, '"secret":"[redacted]"');
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${safe ? " — " + safe : ""}`);
 };
 
 // HTTP status of a would-be WebSocket upgrade (Node's WebSocket hides it).
@@ -189,5 +190,61 @@ rh2.ws.close(4100, "test_drop");
 await rg4.msg("away");
 const [hostGone, hostClose] = await Promise.all([rg4.next((m) => m?.t === "left" && m.id === 0, 20000), rg4.waitClose(30000)]);
 check("dropped host -> left id 0 + close 4000 after grace", hostGone?.id === 0 && hostClose?.code === 4000, `${JSON.stringify(hostGone)} ${JSON.stringify(hostClose)}`);
+
+// Party rooms use stable device ids; authority never travels in a peer-forwarded message.
+const P = code();
+const opt = "&party=1";
+const ph = new Client(P, "host", "First", opt);
+const first = await ph.msg("welcome");
+const clients = [];
+const joined = [];
+for (let i = 1; i <= 5; i++) {
+  const guest = new Client(P, "guest", `P${i}`, opt);
+  const w = await guest.msg("welcome");
+  const join = await ph.msg("joined");
+  check(`party id ${i} has no other peer's credential`, w?.id === i && w.host === 0 &&
+    w.peers.every((p) => p.party && !("secret" in p)) && join?.party && !("secret" in join));
+  clients.push({ guest, w });
+  joined.push(join);
+}
+const seventh = await upgradeStatus(`/v1/room/${P}?role=guest${opt}`);
+check("party has six device slots", seventh.status === 409 && seventh.body.includes("room_full"));
+const [{ guest: successor, w: nextHost }, { guest: observer }] = clients;
+const handover = { game: 7, order: [0, 1, 2, 3] };
+const request = { t: "transfer", id: 1, party: joined[0]?.party, handover };
+observer.ws.send(JSON.stringify(request));
+observer.ws.send(JSON.stringify({ t: "host", host: 2, to: "*" }));
+observer.ws.send(JSON.stringify({ t: "barrier", to: 0 }));
+await ph.msg("barrier");
+check("guest cannot appoint or impersonate a host", await ph.msg("host", 100) === null);
+ph.ws.send(JSON.stringify({ ...request, party: joined[1]?.party }));
+check("stale incarnation refused", !!(await ph.msg("refused")));
+successor.ws.close(4100, "offline");
+await ph.msg("away");
+ph.ws.send(JSON.stringify(request));
+check("away guest cannot be promoted", !!(await ph.msg("refused")));
+const restored = new Client(P, "guest", "Second", `${opt}&rejoin=1&secret=${nextHost.secret}`);
+await restored.msg("welcome");
+await ph.msg("back");
+ph.ws.send(JSON.stringify(request));
+const changes = await Promise.all([ph, restored, observer].map((p) => p.msg("host")));
+check("only successor receives the handover, no credentials", changes.every((m) => m?.host === 1 && !("secret" in m)) &&
+  changes[1].handover?.game === 7 && !changes[0].handover && !changes[2].handover);
+const old = new Client(P, "host", "First", `${opt}&rejoin=0&secret=${first.secret}`);
+const oldWelcome = await old.msg("welcome");
+check("old URL rejoins as guest", oldWelcome?.host === 1 && oldWelcome.id === 0 && !oldWelcome.handover);
+old.ws.close();
+check("old host can leave", (await restored.msg("left"))?.id === 0);
+const replacement = new Client(P, "guest", "New", opt);
+const newcomer = await replacement.msg("welcome");
+check("same room, id zero now a guest", newcomer?.host === 1 && newcomer.id === 0);
+restored.ws.close(4100, "offline");
+await replacement.msg("away");
+const returned = new Client(P, "guest", "Second", `${opt}&rejoin=1&secret=${nextHost.secret}`);
+const back = await returned.msg("welcome");
+check("new host rejoins with original credential and retained handover", back?.host === 1 && back.handover?.game === 7);
+returned.ws.close();
+check("new host departure ends room", (await replacement.msg("left"))?.id === 1 &&
+  (await replacement.waitClose(20000))?.code === 4000);
 
 process.exit(failed ? 1 : 0);

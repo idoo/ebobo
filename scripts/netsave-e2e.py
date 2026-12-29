@@ -5,6 +5,8 @@ server and must agree on every save, load and state hash.
     scripts/netsave-e2e.py target/debug/ebobo game.nes 2
     scripts/netsave-e2e.py target/debug/ebobo game.nes 4 --relay-c
 
+Set EBOBO_SERVER to test against your own server, e.g. http://127.0.0.1:8787.
+
 Phases (each a full host + guests run; the players' HOME dirs under --base live on between
 them, so later phases continue from the files of phase A):
   A  new game; the host saves, a guest saves, the host loads; it runs past one minute, so the
@@ -47,6 +49,8 @@ def run(binary, base, players, secs, host_args=(), guest_args=None, relay=False)
         # The picture of the last frame tells why a lobby never started (who is not ready).
         shot = os.path.join(base, f"p{i}.png")
         cmd = [binary, *args, "--windowed", "--exit-after", str(secs if i == 0 else secs - 6), "--screenshot", shot, "--screenshot-size", "512x480"]
+        if os.environ.get("EBOBO_SERVER"):
+            cmd.extend(["--server", os.environ["EBOBO_SERVER"]])
         if relay:
             cmd.append("--relay")
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -1222,6 +1222,13 @@ fn run_saves(
     }
     let r = reference(&log, start);
     let probe_hash = r.at_start[probe as usize];
+    // Taking disk checkpoints must not drain the host history. Every retained
+    // sample, including those overwritten by rollbacks, must match final input.
+    for (frame, state) in &sessions[0].history {
+        if let Some(expected) = r.at_start.get(*frame as usize) {
+            assert_eq!(state_hash_of(state), *expected, "host history at {frame}");
+        }
+    }
     for i in 0..n {
         assert_eq!(events[i], r.events, "peer {i} events");
         assert_eq!(saved[i], r.saved, "peer {i} saved states");
@@ -1657,7 +1664,57 @@ fn session_host_only_saves_ignore_the_guest() {
 fn session_saves_off_saves_nothing() {
     let Some((saved, mut sessions)) = saves_under(SavePolicy::Off) else { return };
     assert_eq!(saved, [vec![], vec![]]);
+    let host = &sessions[0];
+    assert!(sessions[1].rewind_state().is_none() && sessions[1].recovery_state(60).is_none());
+    assert!(host.recovery_state(0).is_none());
+    let reference = reference(&host.input_log[..331], None);
+    assert_eq!(state_hash_of(host.recovery_state(1).unwrap()), reference.at_start[0]);
+    assert_eq!(state_hash_of(host.recovery_state(60).unwrap()), reference.at_start[30]);
+    let target = (host.sim_frame - 300 + 14) / 30 * 30;
+    assert_eq!(state_hash_of(host.rewind_state().unwrap()), reference.at_start[target as usize]);
     for s in &mut sessions {
         assert!(s.take_saved().is_none() && s.take_checkpoint().is_none());
     }
+}
+
+#[test]
+fn session_checkpoint_expiry_and_pal_rewind() {
+    let (mut host, _guest) = direct_pair();
+    let Some(mut console) = nes() else { return };
+    host.history_step = 25;
+    let mut hashes = Vec::new();
+    for frame in (0..=400).step_by(25) {
+        hashes.push(console.state_hash());
+        host.checkpoint_pending.push_back((frame, console.snapshot()));
+        console.run_frame([0; 4]);
+    }
+    host.confirm_checkpoints(0);
+    host.sim_frame = 12;
+    assert_eq!(state_hash_of(host.rewind_state().unwrap()), hashes[0]);
+    assert_eq!(state_hash_of(host.recovery_state(60).unwrap()), hashes[0]);
+    host.confirm_checkpoints(399);
+    host.sim_frame = 400;
+    assert!(host.recovery_state(75).is_none(), "expired history");
+    assert_eq!(state_hash_of(host.recovery_state(76).unwrap()), hashes[3]);
+    assert_eq!(state_hash_of(host.recovery_state(401).unwrap()), hashes[15], "frame 400 not final yet");
+    assert_eq!(state_hash_of(host.rewind_state().unwrap()), hashes[6]);
+    host.confirm_checkpoints(400);
+    assert!(host.recovery_state(100).is_none());
+    assert_eq!(state_hash_of(host.recovery_state(401).unwrap()), hashes[16]);
+}
+
+#[test]
+fn session_recent_ticks_expire_during_play_and_idle() {
+    let mut ticks = RecentTicks::default();
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    ticks.record(at(0), FrameOutcome { advanced: false, rollback_frames: 8, local_delay: None });
+    ticks.record(at(1), FrameOutcome { advanced: true, rollback_frames: 2, local_delay: Some(1) });
+    ticks.record(at(2), FrameOutcome::default());
+    ticks.record(at(3), FrameOutcome { advanced: true, rollback_frames: 0, local_delay: Some(1) });
+    assert_eq!(ticks.counts(at(9)), (2, 2, 8));
+    assert_eq!(ticks.counts(at(10)), (1, 1, 2));
+    ticks.record(at(11), FrameOutcome { advanced: true, rollback_frames: 1, local_delay: Some(1) });
+    assert_eq!(ticks.counts(at(11)), (1, 1, 1));
+    assert_eq!(ticks.counts(at(21)), (0, 0, 0));
 }

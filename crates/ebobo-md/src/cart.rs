@@ -9,11 +9,13 @@
 //! followed by 16 KB blocks, each holding the odd bytes of 16 KB of ROM in its first half and
 //! the even bytes in its second half.
 //!
-//! Serial EEPROM saves (header RAM type 0xE8) are not emulated: such a game is treated as
-//! having no save memory.
+//! Both parallel RAM and serial EEPROM expose their nonvolatile bytes as a battery image.
+
+mod eeprom;
 
 use std::borrow::Cow;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +74,7 @@ pub struct RomInfo {
     /// The region the console starts as: the first of Americas, Europe, Japan that the game
     /// supports (Americas when the header names none).
     pub region: Region,
-    /// The cartridge has battery-backed RAM.
+    /// The cartridge has persistent RAM or EEPROM.
     pub battery: bool,
 }
 
@@ -304,20 +306,25 @@ impl RamMap {
 }
 
 /// Header fields of a plain image at least [`HEADER_LEN`] long, and its RAM.
-fn header(plain: &[u8]) -> (RomInfo, Option<RamMap>) {
+fn header(plain: &[u8]) -> (RomInfo, Option<RamMap>, Option<eeprom::Board>) {
     let overseas = text(&plain[0x150..0x180]);
     let title = if overseas.is_empty() { text(&plain[0x120..0x150]) } else { overseas };
     let regions = regions(&plain[0x1F0..0x1F3]);
-    let ram = RamMap::from_header(plain);
+    let product = text(&plain[0x180..0x18E]);
+    let mut ram = RamMap::from_header(plain);
+    let board = eeprom::Board::detect(&product, plain, ram);
+    if board.is_some() {
+        ram = None;
+    }
     let info = RomInfo {
         crc32: crc32(&[plain]),
         title,
-        product: text(&plain[0x180..0x18E]),
+        product,
         region: regions.first().copied().unwrap_or(Region::Americas),
         regions,
-        battery: ram.is_some_and(|ram| ram.battery),
+        battery: board.is_some() || ram.is_some_and(|ram| ram.battery),
     };
-    (info, ram)
+    (info, ram, board)
 }
 
 /// The cartridge as built: ROM and header. Cloning is cheap (the ROM is shared).
@@ -327,6 +334,7 @@ pub struct Cart {
     rom: Arc<[u8]>,
     info: RomInfo,
     ram: Option<RamMap>,
+    board: Option<eeprom::Board>,
     /// The ROM is longer than 4 MB: the bank registers are live.
     mapper: bool,
 }
@@ -336,19 +344,87 @@ pub struct Cart {
 pub struct CartState {
     /// Cartridge RAM, battery-backed or not; empty when the cartridge has none.
     ram: Vec<u8>,
-    /// `ram` is kept by a battery.
-    battery: bool,
+    storage: Storage,
     /// Last write to 0xA130F1: bit 0 = RAM visible, bit 1 = RAM write-protected.
     ram_reg: u8,
     /// The 512 KB ROM page seen at each 512 KB of the cartridge area. Entry 0 is fixed.
     banks: [u8; 8],
 }
 
+/// Keep the v1 battery flag as a single byte for all existing boards. Tag 2
+/// introduces a serial device and carries its entire in-flight transaction.
+#[derive(Clone)]
+enum Storage {
+    Volatile,
+    Battery,
+    Serial(eeprom::Serial),
+}
+
+impl Storage {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Volatile => 0,
+            Self::Battery => 1,
+            Self::Serial(_) => 2,
+        }
+    }
+
+    fn persistent(&self) -> bool {
+        !matches!(self, Self::Volatile)
+    }
+}
+
+impl Hash for Storage {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.tag().hash(state);
+        if let Self::Serial(chip) = self {
+            chip.hash(state);
+        }
+    }
+}
+
+impl Serialize for Storage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Serial(chip) => (self.tag(), chip).serialize(serializer),
+            _ => (self.tag(), ()).serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Storage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Storage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a cartridge storage tag and its device state")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Storage, A::Error> {
+                use serde::de::Error;
+                let tag: u8 = seq.next_element()?.ok_or_else(|| A::Error::invalid_length(0, &self))?;
+                let missing = || A::Error::invalid_length(1, &self);
+                match tag {
+                    0 | 1 => {
+                        seq.next_element::<()>()?.ok_or_else(missing)?;
+                        Ok(if tag == 0 { Storage::Volatile } else { Storage::Battery })
+                    }
+                    2 => Ok(Storage::Serial(seq.next_element()?.ok_or_else(missing)?)),
+                    _ => Err(A::Error::custom("unknown cartridge storage")),
+                }
+            }
+        }
+        deserializer.deserialize_tuple(2, Visitor)
+    }
+}
+
 impl Cart {
     /// `region` overrides the header's choice (`None` = `RomInfo::region`).
     pub fn new(bytes: &[u8], region: Option<Region>) -> Result<Cart, RomError> {
         let plain = plain_image(bytes)?;
-        let (mut info, ram) = header(&plain);
+        let (mut info, ram, board) = header(&plain);
         if let Some(region) = region {
             info.region = region;
         }
@@ -357,18 +433,39 @@ impl Cart {
             rom.push(0xFF);
         }
         let mapper = rom.len() > MAPPER_ABOVE;
-        Ok(Cart { rom: rom.into(), info, ram, mapper })
+        Ok(Cart { rom: rom.into(), info, ram, board, mapper })
     }
 
     pub fn info(&self) -> &RomInfo {
         &self.info
     }
 
+    fn memory_size(&self) -> usize {
+        self.board.map_or_else(|| self.ram.map_or(0, |ram| ram.len()), |board| board.size)
+    }
+
+    #[cfg(feature = "system")]
+    pub(crate) fn accepts(&self, state: &CartState) -> bool {
+        state.ram.len() == self.memory_size()
+            && state.storage.persistent() == self.info.battery
+            && match (&state.storage, self.board) {
+                (Storage::Serial(chip), Some(board)) => chip.valid(board),
+                (Storage::Volatile | Storage::Battery, None) => true,
+                _ => false,
+            }
+    }
+
     /// State at power-on: battery RAM filled with 0xFF, default banks.
     pub fn power_on(&self) -> CartState {
         CartState {
-            ram: vec![0xFF; self.ram.map_or(0, |ram| ram.len())],
-            battery: self.info.battery,
+            ram: vec![0xFF; self.memory_size()],
+            storage: if self.board.is_some() {
+                Storage::Serial(eeprom::Serial::new(self.rom.len() > 0x20_0000))
+            } else if self.info.battery {
+                Storage::Battery
+            } else {
+                Storage::Volatile
+            },
             ram_reg: 0,
             banks: [0, 1, 2, 3, 4, 5, 6, 7],
         }
@@ -384,6 +481,11 @@ impl Cart {
     /// the unwired byte lane of 8-bit RAM.
     pub fn read8(&self, state: &CartState, addr: u32) -> u8 {
         let addr = addr & ADDR_MASK;
+        if let (Some(board), Storage::Serial(chip)) = (self.board, &state.storage) {
+            if let Some(value) = board.read(chip, addr) {
+                return value;
+            }
+        }
         if let Some(ram) = self.ram_at(state, addr) {
             return ram.index(addr).and_then(|i| state.ram.get(i)).copied().unwrap_or(0xFF);
         }
@@ -400,9 +502,13 @@ impl Cart {
         u16::from_be_bytes([self.read8(state, addr), self.read8(state, addr | 1)])
     }
 
-    /// Writes reach only RAM that is switched in and not write-protected; ROM ignores them.
+    /// Writes reach the serial latch or enabled, writable RAM; ROM ignores them.
     pub fn write8(&self, state: &mut CartState, addr: u32, val: u8) {
         let addr = addr & ADDR_MASK;
+        if let (Some(board), Storage::Serial(chip)) = (self.board, &mut state.storage) {
+            board.write(chip, &mut state.ram, addr, val);
+            return;
+        }
         let Some(ram) = self.ram_at(state, addr) else { return };
         if ram.gated && state.ram_reg & 2 != 0 {
             return;
@@ -414,6 +520,11 @@ impl Cart {
 
     /// `addr` is even.
     pub fn write16(&self, state: &mut CartState, addr: u32, val: u16) {
+        if let (Some(board), Storage::Serial(chip)) = (self.board, &mut state.storage) {
+            if board.select(chip, addr & ADDR_MASK, val) {
+                return;
+            }
+        }
         let [high, low] = val.to_be_bytes();
         self.write8(state, addr, high);
         self.write8(state, addr | 1, low);
@@ -435,14 +546,14 @@ impl Cart {
 impl CartState {
     /// Battery-backed RAM, if the cartridge has it.
     pub fn battery_ram(&self) -> Option<&[u8]> {
-        self.battery.then_some(self.ram.as_slice())
+        self.storage.persistent().then_some(self.ram.as_slice())
     }
 
     /// Loads a saved battery RAM image (a shorter or longer one is fitted): the RAM keeps its
     /// size, a short image leaves the rest 0xFF, the excess of a long one is dropped. Does
     /// nothing on a cartridge without a battery.
     pub fn load_battery_ram(&mut self, data: &[u8]) {
-        if !self.battery {
+        if !self.storage.persistent() {
             return;
         }
         let kept = data.len().min(self.ram.len());
@@ -696,7 +807,7 @@ mod tests {
             (0xE0, 0x20_0000, 0x21_0000),  // one word more than 64 KB
             (0xF8, 0x40_0001, 0x40_3FFF),  // outside the cartridge area
             (0xF8, 0x2020_2020, 0x2020_2020), // spaces
-            (0xE8, 0x20_0001, 0x20_0001),  // serial EEPROM
+            (0xE8, 0x40_0001, 0x40_0001),  // impossible serial port
             (0x78, 0x20_0001, 0x20_3FFF),  // not a RAM type byte
         ] {
             let (none, mut state) = cart(&image_with_ram(0x1_0000, kind, start, end));
@@ -705,6 +816,182 @@ mod tests {
             none.write8(&mut state, 0x20_0001, 0x11);
             assert_eq!(none.read8(&state, 0x20_0001), 0xFF);
         }
+    }
+
+    fn product(rom: &mut [u8], id: &[u8]) {
+        rom[0x180..0x18E].fill(b' ');
+        put(rom, 0x180, id);
+    }
+
+    #[test]
+    fn eeprom_selection_preserves_sram_and_copier_headers() {
+        let mut rom = image_with_ram(0x4000, 0xE8, 0x20_0001, 0x20_0001);
+        assert!(parse(&rom).unwrap().battery);
+        assert_eq!(cart(&interleave(&rom)).1.battery_ram().unwrap().len(), 128);
+        product(&mut rom, b"GM T-12053 -00");
+        put(&mut rom, 0x18E, &[0xEA, 0x80]);
+        assert_eq!(cart(&rom).1.battery_ram().unwrap().len(), 128);
+        rom[0x1B2] = 0xF8;
+        put(&mut rom, 0x1B8, &0x20_3FFFu32.to_be_bytes());
+        let (cart, mut state) = cart(&rom);
+        cart.write8(&mut state, 0x20_0001, 0xBC);
+        assert_eq!(state.battery_ram().unwrap().len(), 8192);
+        assert_eq!(cart.read8(&state, 0x20_0001), 0xBC);
+
+        // A pre-EEPROM save used a bool here. Old states must still decode.
+        let old = bincode::serialize(&(&state.ram, true, state.ram_reg, state.banks)).unwrap();
+        let loaded: CartState = bincode::deserialize(&old).unwrap();
+        assert_eq!(cart.read8(&loaded, 0x20_0001), 0xBC);
+        assert_eq!(bincode::serialize(&loaded).unwrap(), old);
+    }
+
+    /// Drive the cartridge pins as a 68000 would. Masks are in word order;
+    /// Acclaim's later board uses independent byte strobes instead.
+    struct Master {
+        cart: Cart,
+        state: CartState,
+        clock: u16,
+        data: u16,
+        output: u16,
+        port: u32,
+    }
+
+    impl Master {
+        fn new(id: &[u8], clock: u16, data: u16, output: u16) -> Self {
+            let mut rom = image(0x4000);
+            product(&mut rom, id);
+            let (cart, state) = cart(&rom);
+            Self { cart, state, clock, data, output, port: 0x20_0000 }
+        }
+
+        fn pins(&mut self, clock: bool, data: bool) {
+            if self.clock == 0x100 {
+                // Change data while SCL is low, or while it is held high for START/STOP.
+                if !clock {
+                    self.cart.write8(&mut self.state, self.port, 0);
+                }
+                self.cart.write8(&mut self.state, self.port + 1, data as u8);
+                if clock {
+                    self.cart.write8(&mut self.state, self.port, 1);
+                }
+            } else {
+                let value = (self.clock * u16::from(clock)) | (self.data * u16::from(data));
+                self.cart.write16(&mut self.state, self.port, value);
+            }
+        }
+
+        fn start(&mut self) {
+            self.pins(true, true);
+            self.pins(true, false);
+            self.pins(false, false);
+        }
+
+        fn stop(&mut self) {
+            self.pins(false, false);
+            self.pins(true, false);
+            self.pins(true, true);
+        }
+
+        fn bit(&mut self, data: bool) -> bool {
+            self.pins(false, data);
+            self.pins(true, data);
+            let addr = if self.port == 0x30_0000 { 0x38_0000 } else { self.port };
+            let sample = self.cart.read16(&self.state, addr) & self.output != 0;
+            self.pins(false, data);
+            sample
+        }
+
+        fn send(&mut self, byte: u8) -> bool {
+            for bit in (0..8).rev() {
+                self.bit(byte & (1 << bit) != 0);
+            }
+            !self.bit(true)
+        }
+
+        fn read(&mut self, last: bool) -> u8 {
+            let mut byte = 0;
+            for _ in 0..8 {
+                byte = (byte << 1) | u8::from(self.bit(true));
+            }
+            self.bit(last);
+            byte
+        }
+    }
+
+    #[test]
+    fn eeprom_sega_and_ea_page_program_read_wrap_and_reload() {
+        for mut bus in [
+            Master::new(b"GM T-12046 -00", 2, 1, 1),
+            Master::new(b"GM T-50176 -00", 0x4000, 0x8000, 0x8000),
+        ] {
+            bus.start();
+            assert!(bus.send(0xFE));
+            assert!(bus.send(0x35));
+            assert!(bus.send(0xCA));
+            assert_eq!(bus.state.battery_ram().unwrap()[127], 0xFF);
+            bus.stop();
+            let saved = bus.state.battery_ram().unwrap();
+            assert_eq!(&saved[124..], &[0xCA, 0xFF, 0xFF, 0x35]);
+            let mut fresh = bus.cart.power_on();
+            fresh.load_battery_ram(saved);
+            bus.state = fresh;
+            bus.start();
+            assert!(bus.send(0xFF));
+            assert_eq!(bus.read(false), 0x35);
+            assert_eq!(bus.read(true), 0xFF);
+            bus.stop();
+        }
+    }
+
+    #[test]
+    fn eeprom_address_modes_random_read_and_nack() {
+        for (mut bus, size, control, address) in [
+            (Master::new(b"GM T-081326-00", 0x200, 0x100, 0x200), 256, 0xA0, 0xA5),
+            (Master::new(b"GM T-081586-00", 0x100, 1, 1), 2048, 0xAE, 0x7A5),
+            (Master::new(b"GM T-81576 -00", 0x100, 1, 1), 8192, 0xA0, 0x1FA5),
+            (Master::new(b"GM T-120096-50", 0x200, 0x100, 0x80), 1024, 0xA6, 0x3A5),
+        ] {
+            if size == 1024 {
+                bus.port = 0x30_0000;
+            }
+            assert_eq!(bus.state.battery_ram().unwrap().len(), size);
+            bus.start();
+            assert!(!bus.send(0xB0));
+            bus.stop();
+            for write in [true, false] {
+                bus.start();
+                assert!(bus.send(control));
+                if size == 8192 {
+                    assert!(bus.send((address >> 8) as u8));
+                }
+                assert!(bus.send(address as u8));
+                if write {
+                    assert!(bus.send(0xA6));
+                    assert!(bus.send(0x81));
+                } else {
+                    bus.start();
+                    assert!(bus.send(control | 1));
+                    assert_eq!(bus.read(false), 0xA6);
+                    assert_eq!(bus.read(true), 0x81);
+                    assert_eq!(bus.read(true), 0xFF);
+                }
+                bus.stop();
+                assert_eq!(&bus.state.battery_ram().unwrap()[address..address + 2], &[0xA6, 0x81]);
+            }
+        }
+    }
+
+    #[test]
+    fn eeprom_acclaim_word_strobe_selects_rom_without_clocking() {
+        let mut rom = image(0x20_0002);
+        product(&mut rom, b"GM T-81406 -00");
+        rom[0x20_0001] = 0xA5;
+        let (cart, mut state) = cart(&rom);
+        assert_eq!(cart.read8(&state, 0x20_0001), 0xA5);
+        cart.write16(&mut state, 0x20_0000, 0);
+        assert_eq!(cart.read8(&state, 0x20_0001), 1);
+        cart.write16(&mut state, 0x20_0000, 1);
+        assert_eq!(cart.read8(&state, 0x20_0001), 0xA5);
     }
 
     #[test]

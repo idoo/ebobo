@@ -2,6 +2,7 @@
 //! Owner: session slice.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -100,8 +101,16 @@ pub struct NetStats {
     pub peers: Vec<PeerStats>,
     /// Frames re-simulated by the last `advance`.
     pub last_rollback: u32,
+    /// Running ticks that could not advance during the last ten seconds.
+    pub stalls_10s: u32,
+    /// Ticks that re-simulated at least one frame in the same window.
+    pub rollbacks_10s: u32,
+    /// Deepest such rollback, in frames.
+    pub max_depth_10s: u32,
     /// This machine's current input delay in frames.
     pub input_delay: usize,
+    /// Frontend measurement from local pad poll to SDL present, not display scanout.
+    pub input_to_present_ms: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,6 +119,8 @@ pub struct FrameOutcome {
     pub advanced: bool,
     /// Frames re-simulated because remote inputs differed from the prediction.
     pub rollback_frames: u32,
+    /// Delay in effect for the accepted local sample; absent on retries and drops.
+    pub local_delay: Option<usize>,
 }
 
 /// The ggrs socket: shares the link with the session so `take_departed`/`stats`/`leave` stay
@@ -117,7 +128,7 @@ pub struct FrameOutcome {
 /// (ggrs 0.13 reports no bandwidth).
 struct SharedSocket {
     link: Rc<RefCell<Option<Link>>>,
-    sent: Rc<RefCell<[u64; 4]>>,
+    sent: Rc<RefCell<[u64; crate::MAX_PEERS]>>,
 }
 
 impl ggrs::NonBlockingSocket<PeerId> for SharedSocket {
@@ -178,6 +189,36 @@ const DELAY_MIN_GAP: Duration = Duration::from_secs(1);
 const CHECKPOINT_EVERY: i32 = 300;
 /// Frame of the save a game was started from: before every simulated frame.
 const START_FRAME: i32 = -1;
+
+/// Only ticks with a stall or rollback occupy space. A tick can have both.
+#[derive(Default)]
+struct RecentTicks(VecDeque<(Instant, FrameOutcome)>);
+
+impl RecentTicks {
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn record(&mut self, now: Instant, tick: FrameOutcome) {
+        while self.0.front().is_some_and(|(at, _)| now.duration_since(*at) >= Self::WINDOW) {
+            self.0.pop_front();
+        }
+        if !tick.advanced || tick.rollback_frames != 0 {
+            self.0.push_back((now, tick));
+        }
+    }
+
+    fn counts(&self, now: Instant) -> (u32, u32, u32) {
+        let (mut stalls, mut rollbacks, mut depth) = (0, 0, 0);
+        for &(at, tick) in self.0.iter().rev() {
+            if now.duration_since(at) >= Self::WINDOW {
+                break;
+            }
+            stalls += u32::from(!tick.advanced);
+            rollbacks += u32::from(tick.rollback_frames != 0);
+            depth = depth.max(tick.rollback_frames);
+        }
+        (stalls, rollbacks, depth)
+    }
+}
 
 /// A shared save: the state at the start of `frame`, saved by the player on controller `slot`.
 struct SaveRecord {
@@ -241,16 +282,18 @@ pub struct NetSession {
     ggrs: P2PSession<EboboConfig>,
     /// This device's peer id.
     me: PeerId,
+    host: PeerId,
     /// Controller indexes (GGRS handles) this device plays, ascending.
     locals: Vec<usize>,
     /// Whose save and load bits count.
     save_policy: SavePolicy,
     link: Rc<RefCell<Option<Link>>>,
-    sent: Rc<RefCell<[u64; 4]>>,
+    sent: Rc<RefCell<[u64; crate::MAX_PEERS]>>,
     started: Instant,
     slots: Vec<PeerId>,
     pending: Vec<NetEvent>,
     last_rollback: u32,
+    recent: RecentTicks,
     /// GGRS frame the next `AdvanceFrame` simulates (turbo phase).
     sim_frame: i32,
     /// Smoothed RTT per handle; the local one stays empty.
@@ -285,8 +328,12 @@ pub struct NetSession {
     drops: u32,
     /// The newest final `INPUT_SAVE` state `take_saved` has not handed out yet.
     saved_ready: Option<Snapshot>,
-    /// The newest checkpoint, not final yet: (frame, state at the start of it).
-    checkpoint_pending: Option<(i32, Snapshot)>,
+    /// Host samples every half second, guests only at disk checkpoint boundaries.
+    /// Unconfirmed samples are discarded and recreated on rollback.
+    checkpoint_pending: VecDeque<(i32, Snapshot)>,
+    history_step: i32,
+    /// Host only. Never used as an INPUT_LOAD slot or drained by disk saves.
+    history: VecDeque<(i32, Snapshot)>,
     /// The newest final checkpoint `take_checkpoint` has not handed out yet.
     checkpoint_ready: Option<Snapshot>,
     /// Tests: the input words of every simulated frame, as last simulated.
@@ -340,6 +387,7 @@ impl NetSession {
         notify_delay: Duration,
     ) -> Result<NetSession, NetError> {
         let me = link.me();
+        let host = link.host_id();
         let locals: Vec<usize> = (0..slots.len()).filter(|&h| slots[h] == me).collect();
         if locals.is_empty() {
             return Err(NetError::Io(format!("local peer {me:?} has no slot")));
@@ -363,7 +411,7 @@ impl NetSession {
             builder = builder.add_player(kind, handle).map_err(io)?;
         }
         let link = Rc::new(RefCell::new(Some(link)));
-        let sent = Rc::new(RefCell::new([0u64; 4]));
+        let sent = Rc::new(RefCell::new([0u64; crate::MAX_PEERS]));
         let socket = SharedSocket { link: link.clone(), sent: sent.clone() };
         let ggrs = builder.start_p2p_session(socket).map_err(io)?;
         Ok(NetSession {
@@ -373,10 +421,12 @@ impl NetSession {
             started: Instant::now(),
             slots: slots.to_vec(),
             me,
+            host,
             locals,
             save_policy: saves,
             pending: Vec::new(),
             last_rollback: 0,
+            recent: RecentTicks::default(),
             sim_frame: 0,
             rtt: vec![RttEstimator::default(); slots.len()],
             rtt_sampled: None,
@@ -390,7 +440,9 @@ impl NetSession {
             submitted: None,
             drops: 0,
             saved_ready: None,
-            checkpoint_pending: None,
+            checkpoint_pending: VecDeque::new(),
+            history_step: (fps as i32 / 2).max(1),
+            history: VecDeque::new(),
             checkpoint_ready: None,
             #[cfg(test)]
             input_log: Vec::new(),
@@ -432,9 +484,48 @@ impl NetSession {
 
     /// The newest confirmed periodic checkpoint not yet taken (identical on every peer at the
     /// same frame), for the "last moment" file. Older untaken ones are gone. Always `None`
-    /// with `SavePolicy::Off`: no checkpoint is recorded then.
+    /// with `SavePolicy::Off`: the host's short recovery history stays in RAM only.
     pub fn take_checkpoint(&mut self) -> Option<Snapshot> {
         self.checkpoint_ready.take()
+    }
+
+    /// Host regroup state nearest five seconds behind the displayed game, clamped
+    /// to the start in a young session. Half-second samples at both 50 and 60 Hz.
+    pub fn rewind_state(&self) -> Option<&Snapshot> {
+        let target = self.sim_frame - 10 * self.history_step;
+        self.history.iter().min_by_key(|(frame, _)| frame.abs_diff(target)).map(|(_, state)| state)
+    }
+
+    /// Host regroup state strictly before the divergent checksum. Frame zero is
+    /// captured too, so the very first checksum can trigger recovery.
+    pub fn recovery_state(&self, desync_frame: i32) -> Option<&Snapshot> {
+        self.history.iter().rev().find(|(frame, _)| *frame < desync_frame).map(|(_, state)| state)
+    }
+
+    pub fn host_id(&self) -> PeerId {
+        self.host
+    }
+
+    fn persist_frame(&self, frame: i32) -> bool {
+        self.save_policy != SavePolicy::Off && frame > 0 && frame % CHECKPOINT_EVERY == 0
+    }
+
+    fn confirm_checkpoints(&mut self, through: i32) {
+        while self.checkpoint_pending.front().is_some_and(|c| c.0 <= through) {
+            let (frame, state) = self.checkpoint_pending.pop_front().unwrap();
+            if self.me == self.host {
+                if self.persist_frame(frame) {
+                    self.checkpoint_ready = Some(state.clone());
+                }
+                // Keep one extra second for confirmation lag and rounding.
+                while self.history.front().is_some_and(|c| c.0 < frame - 12 * self.history_step) {
+                    self.history.pop_front();
+                }
+                self.history.push_back((frame, state));
+            } else {
+                self.checkpoint_ready = Some(state);
+            }
+        }
     }
 
     /// Moves `final_through` forward and reports what became final: `Saved` and `Loaded` in
@@ -473,9 +564,7 @@ impl NetSession {
             }
             self.saves.drain(..newest);
         }
-        if self.checkpoint_pending.as_ref().is_some_and(|c| c.0 <= through) {
-            self.checkpoint_ready = self.checkpoint_pending.take().map(|c| c.1);
-        }
+        self.confirm_checkpoints(through);
     }
 
     /// True once every peer is synchronized.
@@ -598,7 +687,9 @@ impl NetSession {
                     // What was recorded for the frames about to be re-simulated is void.
                     self.saves.retain(|s| s.frame < frame);
                     self.loads.retain(|l| l.0 < frame);
-                    self.checkpoint_pending.take_if(|c| c.0 >= frame);
+                    while self.checkpoint_pending.back().is_some_and(|c| c.0 >= frame) {
+                        self.checkpoint_pending.pop_back();
+                    }
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
                     let frame = self.sim_frame;
@@ -618,7 +709,7 @@ impl NetSession {
                         reset |= input & INPUT_RESET != 0;
                         // A save or load from a player the room's setting does not let save
                         // is ignored, the same on every peer.
-                        let may_save = self.save_policy.allows(self.slots[slot]);
+                        let may_save = self.save_policy.allows(self.slots[slot], self.host);
                         if may_save && input & INPUT_SAVE != 0 {
                             saver.get_or_insert(slot);
                         }
@@ -640,8 +731,8 @@ impl NetSession {
                     if let Some(slot) = saver {
                         self.saves.push(SaveRecord { frame, slot, state: console.snapshot() });
                     }
-                    if self.save_policy != SavePolicy::Off && frame > 0 && frame % CHECKPOINT_EVERY == 0 {
-                        self.checkpoint_pending = Some((frame, console.snapshot()));
+                    if (self.me == self.host && frame % self.history_step == 0) || self.persist_frame(frame) {
+                        self.checkpoint_pending.push_back((frame, console.snapshot()));
                     }
                     if let Some(slot) = loader {
                         if let Some(save) = self.saves.iter().rev().find(|s| s.frame < frame) {
@@ -670,10 +761,14 @@ impl NetSession {
         // last change (two increases without one would send overlapping fill frames). An input
         // with a one-frame bit is skipped: an increase copies the last input, which would
         // repeat the reset, save or load.
+        let now = Instant::now();
+        let local_delay = taken.then_some(self.delay.delay());
         if new_frame && taken && word & ONE_FRAME_BITS == 0 {
-            self.adapt_delay(Instant::now())?;
+            self.adapt_delay(now)?;
         }
-        Ok(FrameOutcome { advanced: new_frame, rollback_frames: self.last_rollback })
+        let outcome = FrameOutcome { advanced: new_frame, rollback_frames: self.last_rollback, local_delay };
+        self.recent.record(now, outcome);
+        Ok(outcome)
     }
 
     fn adapt_delay(&mut self, now: Instant) -> Result<(), NetError> {
@@ -739,7 +834,8 @@ impl NetSession {
                 stats
             })
             .collect();
-        NetStats { peers, last_rollback: self.last_rollback, input_delay: self.delay.delay() }
+        let (stalls_10s, rollbacks_10s, max_depth_10s) = self.recent.counts(Instant::now());
+        NetStats { peers, last_rollback: self.last_rollback, input_delay: self.delay.delay(), input_to_present_ms: None, stalls_10s, rollbacks_10s, max_depth_10s }
     }
 
     /// Frames we are ahead of the slowest peer (> 0: slow down a little).

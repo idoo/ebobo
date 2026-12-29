@@ -26,12 +26,14 @@ use std::fmt;
 pub use diag::{NatKind, NetDiag, diagnose};
 pub use lobby::{GameStart, Lobby, LobbyConfig, LobbyMode, LobbyStatus, PlayerInfo, Resume, ResumeInfo, ResumeKind, RomState, Stage, EMPTY_SEAT};
 pub use session::{FrameOutcome, NetEvent, NetSession, NetStats, PeerStats};
-pub use mesh::Link;
+pub use mesh::{Link, Spectators, WatchFrame};
 pub use transport::{PeerId, RouteKind};
 
 /// Lobby `proto` value; peers with a different one refuse to play together.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const MAX_PLAYERS: usize = 4;
+/// Device IDs include two additional spectator connections. Controller arrays stay four-wide.
+pub const MAX_PEERS: usize = MAX_PLAYERS + 2;
 pub const DEFAULT_DIRECT_PORT: u16 = 7777;
 /// Netplay input bits 0-15: the pad, in the system's own pad bits (`ebobo_console::nes::pad` in
 /// the low byte, `ebobo_console::md::pad`).
@@ -86,10 +88,10 @@ impl SavePolicy {
     }
 
     /// Whether a save or load pressed by `peer` counts.
-    pub fn allows(self, peer: PeerId) -> bool {
+    pub fn allows(self, peer: PeerId, host: PeerId) -> bool {
         match self {
             SavePolicy::Everyone => true,
-            SavePolicy::Host => peer == PeerId(0),
+            SavePolicy::Host => peer == host,
             SavePolicy::Off => false,
         }
     }

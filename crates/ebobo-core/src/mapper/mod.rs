@@ -649,6 +649,7 @@ pub(crate) mod test_util {
             mirroring: Mirroring::Horizontal,
             region: Region::Ntsc,
             four_score: false,
+            famicom_adapter: false,
             crc32: 0,
             trainer: None,
             esx: None,

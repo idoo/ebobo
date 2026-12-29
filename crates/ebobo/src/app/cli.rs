@@ -12,7 +12,8 @@ usage: ebobo [ROM] [options]
   ROM                  play a NES or Mega Drive game (.nes .md .gen .smd .bin, or a .zip of
                        one) alone or with local pads
   --host ROM           create an online room for ROM and show its code
-  --join CODE          join an online room by its code
+  --join CODE          join an online room by its code or invitation link
+  --invite URL         open ebobo://join/CODE[?server=URL] (also accepted without --invite)
   --listen ROM         host by IP: wait for a player on UDP --port (default 7777)
   --port P             UDP port for --listen
   --connect ADDR       join a game hosted by IP (host:port)
@@ -70,7 +71,7 @@ pub enum Start {
     Menu,
     Solo(PathBuf),
     Host(PathBuf),
-    Join(String),
+    Join(super::invite::Invite),
     Listen(PathBuf),
     Connect(String),
 }
@@ -151,6 +152,15 @@ impl Cli {
 /// prints it with the usage and exits with status 2.
 pub fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut cli = Cli::default();
+    // Protocol handlers pass a single URL. Never interpret extra arguments from an OS
+    // command-line expansion as options (in particular, file-writing options).
+    if args.first().is_some_and(|s| s == "--invite") {
+        let [_, url] = args else {
+            return Err("--invite expects exactly one link".into());
+        };
+        set_invite(&mut cli, url)?;
+        return Ok(Parsed::Run(cli));
+    }
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -170,8 +180,12 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "--listen" => set_start(&mut cli, Start::Listen(value(flag)?.into()))?,
             "--join" => {
                 let raw = value(flag)?;
-                let code = ebobo_net::normalize_code(&raw).ok_or_else(|| format!("bad room code: {raw}"))?;
-                set_start(&mut cli, Start::Join(code))?
+                if super::invite::is_url(&raw) {
+                    set_invite(&mut cli, &raw)?;
+                } else {
+                    let code = ebobo_net::normalize_code(&raw).ok_or_else(|| format!("bad room code: {raw}"))?;
+                    set_start(&mut cli, Start::Join(super::invite::Invite { code, server: None }))?;
+                }
             }
             "--connect" => set_start(&mut cli, Start::Connect(value(flag)?))?,
             "--port" => {
@@ -180,7 +194,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 cli.port = Some(port);
             }
             "--relay" => cli.relay = true,
-            "--server" => cli.server = Some(value(flag)?),
+            "--server" => set_server(&mut cli, value(flag)?)?,
             "--name" => {
                 let name = value(flag)?;
                 cli.name = Some(name.chars().take(16).collect());
@@ -263,6 +277,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--script" => cli.script = parse_script(&value(flag)?)?,
             _ if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option: {flag}")),
+            _ if super::invite::is_url(arg) => set_invite(&mut cli, arg)?,
             _ => set_start(&mut cli, Start::Solo(arg.into()))?,
         }
         if inline.is_some() && matches!(flag, "--relay" | "--fullscreen" | "--windowed" | "--library" | "--fresh") {
@@ -276,6 +291,22 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
         return Err("--library starts in the library: give no ROM, --host, --join, --listen or --connect".into());
     }
     Ok(Parsed::Run(cli))
+}
+
+fn set_invite(cli: &mut Cli, raw: &str) -> Result<(), String> {
+    let invite = super::invite::parse(raw).ok_or("invalid ebobo invitation")?;
+    if invite.server.is_some() && cli.server.is_some() {
+        return Err("give only one signaling server".into());
+    }
+    set_start(cli, Start::Join(invite))
+}
+
+fn set_server(cli: &mut Cli, server: String) -> Result<(), String> {
+    if cli.server.is_some() || matches!(&cli.start, Start::Join(invite) if invite.server.is_some()) {
+        return Err("give only one signaling server".into());
+    }
+    cli.server = Some(server);
+    Ok(())
 }
 
 fn set_start(cli: &mut Cli, start: Start) -> Result<(), String> {
@@ -329,10 +360,31 @@ mod tests {
     fn modes() {
         assert_eq!(run(&["mario.nes"]).start, Start::Solo("mario.nes".into()));
         assert_eq!(run(&["--host", "a.nes"]).start, Start::Host("a.nes".into()));
-        assert_eq!(run(&["--join", "ab-cd e"]).start, Start::Join("ABCDE".into()));
+        assert_eq!(run(&["--join", "ab-cd e"]).start, Start::Join(crate::app::invite::Invite { code: "ABCDE".into(), server: None }));
         let cli = run(&["--listen", "a.nes", "--port", "9000"]);
         assert_eq!((cli.start, cli.port), (Start::Listen("a.nes".into()), Some(9000)));
         assert_eq!(run(&["--connect=1.2.3.4:7777"]).start, Start::Connect("1.2.3.4:7777".into()));
+    }
+
+    #[test]
+    fn invite_launch() {
+        let link = "ebobo://join/abcde?server=https%3A%2F%2Fplay.example";
+        for args in [&[link][..], &["--invite", link], &["--join", link]] {
+            let cli = run(args);
+            let mut cfg = Config::default();
+            let saved = cfg.server.clone();
+            cli.apply(&mut cfg);
+            assert_eq!(cfg.server, saved);
+            let Start::Join(invite) = cli.start else { panic!("expected invitation") };
+            assert_eq!(invite.code, "ABCDE");
+            assert_eq!(invite.server.as_deref(), Some("https://play.example"));
+        }
+        assert!(p(&["--invite", link, "--screenshot", "file"]).is_err());
+        assert!(p(&["--invite", "game.nes"]).is_err());
+        assert!(p(&["ebobo://host/ABCDE"]).is_err());
+        assert!(p(&["--server", "https://other.example", link]).is_err());
+        assert!(p(&[link, "--server", "https://other.example"]).is_err());
+        assert!(p(&[link, "game.nes"]).is_err());
     }
 
     #[test]

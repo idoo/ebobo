@@ -169,6 +169,20 @@ fn esx_crc_covers_chunk() {
 }
 
 #[test]
+fn famicom_adapter_identity_covers_esx_and_wiring() {
+    let mut base = rom();
+    base[7] = 8;
+    base[15] = 3;
+    let mut extended = with_chunk(&base);
+    let id = cart::parse(&extended).unwrap().crc32;
+    assert_ne!(id, cart::parse(&base).unwrap().crc32);
+    extended[15] = 2;
+    let four_score = cart::parse(&extended).unwrap().crc32;
+    assert_ne!(id, four_score);
+    assert_eq!(four_score, cart::parse(&with_chunk(&rom())).unwrap().crc32);
+}
+
+#[test]
 fn esx_malformed_chunk_rejected() {
     let base = rom();
     let good = Esx::build(&[bank()]).unwrap();

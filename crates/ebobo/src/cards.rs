@@ -291,9 +291,12 @@ impl Cards {
 
     /// The selected game as an index into the games of the last `update` / `draw`; `None` on
     /// the Rescan tile or with nothing shown.
-    #[cfg(test)]
     pub fn selected(&self) -> Option<usize> {
         self.view.get(self.sel).copied()
+    }
+
+    pub fn rescan_selected(&self) -> bool {
+        self.rescan && self.sel == self.view.len()
     }
 
     /// One frame of input. `now`: Unix seconds; `dt`: time since the last call.
@@ -477,7 +480,7 @@ impl Cards {
         if self.search.is_empty() {
             // Under the Hidden filter the line names it: its chip is only an icon.
             let title = if self.filter == Filter::Hidden { lang.tr(S::FilterHidden) } else { title };
-            f.draw(c, 8, TITLE_Y, title, WHITE, 1);
+            f.draw(c, 24, TITLE_Y, title, WHITE, 1);
         } else {
             if self.search_lang != Some(lang) {
                 self.search_lang = Some(lang);
@@ -487,8 +490,12 @@ impl Cards {
                 self.search_line.push_str(&self.search);
                 self.search_line.push('_');
                 self.search_line.push_str(tail);
+                // Keep the cursor visible between the back button and the four-digit count.
+                if let Some((start, _)) = self.search_line.char_indices().rev().nth(22) {
+                    self.search_line.drain(..start);
+                }
             }
-            f.draw(c, 8, TITLE_Y, &self.search_line, WHITE, 1);
+            f.draw(c, 24, TITLE_Y, &self.search_line, WHITE, 1);
         }
         let mut buf = [0u8; 20];
         let count = digits(self.view.len(), &mut buf);
@@ -540,7 +547,9 @@ impl Cards {
 
         // Empty states.
         if games.is_empty() {
-            f.draw_centered(c, 124, lang.tr(S::NoRoms), SEC, 1);
+            if !scanning {
+                f.draw_centered(c, 124, lang.tr(S::NoRoms), WHITE, 1);
+            }
         } else if total == 0 {
             let text = match self.filter {
                 _ if !self.search.is_empty() => S::NothingFound,
@@ -684,7 +693,7 @@ impl Cards {
     fn activate(&self, games: &[Game]) -> Option<Action> {
         match self.view.get(self.sel) {
             Some(&i) => games[i].runnable.then_some(Action::Start(i)),
-            None if self.rescan && self.sel == self.view.len() => Some(Action::Rescan),
+            None if self.rescan_selected() => Some(Action::Rescan),
             None => None,
         }
     }

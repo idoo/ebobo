@@ -121,7 +121,39 @@ pub fn merge_changes(saved: &mut Config, before: &Config, after: &Config) {
             }
         )*};
     }
-    take!(nickname, server, rom_dirs, fullscreen, scale, screen, effect, input_delay, force_relay, direct_port, last_join_addr, lang, volume, ff_toggle, sprite_limit, online_saves);
+    take!(nickname, server, rom_dirs, fullscreen, scale, screen, effect, input_delay, force_relay, direct_port, last_join_addr, lang, volume, ff_toggle, run_ahead, sprite_limit, online_saves);
+}
+
+/// Timestamp accepted local inputs, not retries at the prediction window. Queue by
+/// simulation frame so real time spent stalled counts but re-simulated frames don't.
+#[derive(Default)]
+pub(super) struct InputLatency {
+    pending: std::collections::VecDeque<(u64, Instant)>,
+    mean_ms: Option<f64>,
+}
+
+impl InputLatency {
+    pub(super) fn submit(&mut self, advanced: u64, delay: usize, sampled: Instant) {
+        self.pending.push_back((advanced + 1 + delay as u64, sampled));
+    }
+
+    pub(super) fn presented(&mut self, advanced: u64, now: Instant) {
+        while let Some(&(target, sampled)) = self.pending.front() {
+            if target > advanced {
+                break;
+            }
+            self.pending.pop_front();
+            if target == advanced {
+                let ms = now.duration_since(sampled).as_secs_f64() * 1000.0;
+                let mean = self.mean_ms.get_or_insert(ms);
+                *mean += (ms - *mean) / 16.0;
+            }
+        }
+    }
+
+    pub(super) fn ms(&self) -> Option<u32> {
+        self.mean_ms.map(|ms| ms.round() as u32)
+    }
 }
 
 /// Fast-forward state after one tick. Hold mode: on while the button is held. Toggle mode:
@@ -328,11 +360,30 @@ mod tests {
         before.server = "http://cli".into(); // --server
         let mut after = before.clone();
         after.volume = 0.3; // user edit in settings
+        after.run_ahead = true;
         let mut saved = saved0.clone();
         merge_changes(&mut saved, &before, &after);
         assert_eq!(saved.volume, 0.3);
+        assert!(saved.run_ahead);
         assert!(!saved.force_relay);
         assert_eq!(saved.server, saved0.server);
+    }
+
+    #[test]
+    fn app_input_latency_counts_stall_time_but_not_repeated_presents() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut latency = InputLatency::default();
+        latency.submit(7, 1, start);
+        latency.presented(7, at(10));
+        latency.presented(8, at(40));
+        assert_eq!(latency.ms(), None);
+        latency.presented(9, at(60));
+        latency.presented(9, at(130));
+        assert_eq!(latency.ms(), Some(60));
+        latency.submit(9, 0, at(140));
+        latency.presented(10, at(152));
+        assert_eq!(latency.ms(), Some(57));
     }
 
     #[test]

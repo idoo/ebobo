@@ -212,9 +212,13 @@ fn worker(home: PathBuf, ids: mpsc::Receiver<u32>) {
         }
         let mut steam = Command::new("steam");
         steam.arg(force_url(id));
-        if let Err(err) = detached(steam).status() {
-            eprintln!("ebobo: steam input: {err}");
-            failed = true;
+        let started = std::time::Instant::now();
+        match detached(steam).status() {
+            Ok(status) => eprintln!("ebobo: steam input pin {id}: {status} in {:?}", started.elapsed()),
+            Err(err) => {
+                eprintln!("ebobo: steam input pin {id} failed after {:?}: {err}", started.elapsed());
+                failed = true;
+            }
         }
     }
 }
@@ -224,11 +228,12 @@ struct Pin {
     appid: Option<u32>,
     focused: bool,
     repin: Option<Duration>,
+    wake_repin: Option<Duration>,
 }
 
 impl Pin {
     fn new(appid: Option<u32>) -> Pin {
-        Pin { appid, focused: false, repin: None }
+        Pin { appid, focused: false, repin: None, wake_repin: None }
     }
 
     /// The id to send on a focus change, if any.
@@ -243,6 +248,7 @@ impl Pin {
             Some(appid)
         } else {
             self.repin = None;
+            self.wake_repin = None;
             Some(DESKTOP_LAYOUT)
         }
     }
@@ -255,17 +261,23 @@ impl Pin {
             return None;
         }
         if dt > SLEEP_GAP {
-            self.repin = Some(WAKE_REPIN);
+            // Focus can return on the very same frame. The early wake pin must
+            // not consume the later retry that survives Steam's layout override.
+            self.wake_repin = Some(WAKE_REPIN);
             return None;
         }
-        let left = self.repin?;
-        if left <= dt {
-            self.repin = None;
-            Some(appid)
-        } else {
-            self.repin = Some(left - dt);
-            None
+        let mut due = false;
+        for timer in [&mut self.repin, &mut self.wake_repin] {
+            if let Some(left) = timer {
+                if *left <= dt {
+                    *timer = None;
+                    due = true;
+                } else {
+                    *left -= dt;
+                }
+            }
         }
+        due.then_some(appid)
     }
 }
 
@@ -274,6 +286,7 @@ impl Pin {
 pub struct SteamInput {
     desktop: bool,
     pin: Pin,
+    last_tick: std::time::SystemTime,
     home: Option<PathBuf>,
     /// The worker thread, started with the first send.
     tx: Option<Sender<u32>>,
@@ -294,7 +307,7 @@ impl SteamInput {
                 .and_then(|id| appid_from_game_id(&id))
                 .or_else(|| appid_from_shortcuts(home))
         });
-        SteamInput { desktop, pin: Pin::new(appid), home, tx: None }
+        SteamInput { desktop, pin: Pin::new(appid), last_tick: std::time::SystemTime::now(), home, tx: None }
     }
 
     /// SteamOS desktop session (not Game Mode), whether or not pinning is possible.
@@ -311,7 +324,14 @@ impl SteamInput {
 
     /// Once per main-loop iteration; `dt` = time since the previous call.
     pub fn tick(&mut self, dt: Duration) {
-        if let Some(id) = self.pin.tick(dt) {
+        if self.pin.appid.is_none() {
+            return;
+        }
+        // On Linux the monotonic frame clock stops during suspend.
+        let now = std::time::SystemTime::now();
+        let gap = now.duration_since(self.last_tick).unwrap_or_default();
+        self.last_tick = now;
+        if let Some(id) = self.pin.tick(if gap > SLEEP_GAP { gap } else { dt }) {
             self.send(id);
         }
     }
@@ -548,6 +568,25 @@ mod tests {
         sent.extend(pin.tick(Duration::from_secs(3)));
         ticks(&mut pin, &mut sent, 100);
         assert_eq!(sent, [APPID, APPID, APPID, DESKTOP_LAYOUT]);
+    }
+
+    #[test]
+    fn wake_at_focus_keeps_the_late_retry() {
+        let mut pin = Pin::new(Some(APPID));
+        assert_eq!(pin.set_focus(true), Some(APPID));
+        assert_eq!(pin.tick(Duration::from_secs(8)), None);
+        let mut sent = Vec::new();
+        ticks(&mut pin, &mut sent, 10);
+        assert_eq!(sent, [APPID]);
+        ticks(&mut pin, &mut sent, 29);
+        assert_eq!(sent, [APPID]);
+        ticks(&mut pin, &mut sent, 1);
+        assert_eq!(sent, [APPID, APPID]);
+
+        assert_eq!(pin.tick(Duration::from_secs(8)), None);
+        assert_eq!(pin.set_focus(false), Some(DESKTOP_LAYOUT));
+        assert_eq!(pin.set_focus(true), Some(APPID));
+        assert_eq!(pin.tick(WAKE_REPIN), None);
     }
 
     #[test]

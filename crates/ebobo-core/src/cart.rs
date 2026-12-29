@@ -75,10 +75,12 @@ pub struct RomInfo {
     pub mirroring: Mirroring,
     /// NES 2.0 CPU/PPU timing, else iNES flags; `Ntsc` when unknown.
     pub region: Region,
-    /// NES 2.0 default expansion device is a Four Score / Satellite.
+    /// NES 2.0 requests four players (Four Score / Satellite or Famicom adapter).
     pub four_score: bool,
-    /// CRC-32 (IEEE) of PRG ROM followed by CHR ROM and the ESX1 chunk (when present), without
-    /// header and trainer. This is the game identity used by netplay and ROM databases.
+    /// Controllers 3 and 4 use D1 instead of following controllers 1 and 2 on D0.
+    pub famicom_adapter: bool,
+    /// CRC-32 (IEEE) of PRG ROM, CHR ROM and optional ESX chunk, without header or trainer.
+    /// Famicom four-player games append a wiring tag for netplay and save compatibility.
     pub crc32: u32,
     /// 512-byte trainer mapped at $7000, if present.
     pub trainer: Option<RomBytes>,
@@ -408,10 +410,9 @@ pub fn parse(bytes: &[u8]) -> Result<RomInfo, RomError> {
         Region::Ntsc
     };
 
-    // NES 2.0 byte 15, Default Expansion Device (https://www.nesdev.org/wiki/NES_2.0
-    // #Default_Expansion_Device): $02 = "NES Four Score/Satellite with two additional standard
-    // controllers". Other multitap entries ($03 Famicom Four Players Adapter) are Famicom-only.
-    let four_score = is_nes2 && (bytes[15] & 0x3F) == 0x02;
+    // NES 2.0 byte 15: $02 Four Score/Satellite, $03 Famicom Four Players Adapter.
+    let device = if is_nes2 { bytes[15] & 0x3F } else { 0 };
+    let famicom_adapter = device == 3;
 
     let mut off = 16usize;
     let trainer = if has_trainer {
@@ -435,10 +436,11 @@ pub fn parse(bytes: &[u8]) -> Result<RomInfo, RomError> {
     }
     let chr = &bytes[off..off + chr_size];
 
-    let crc = match &esx {
-        Some(e) => crc32(&[prg, chr, &e.raw]),
-        None => crc32(&[prg, chr]),
-    };
+    // The lobby negotiates only an on/off switch. Never reuse a peer's copy with
+    // different wiring, even when the program and graphics are byte-identical.
+    let wiring: &[u8] = if famicom_adapter { b"FC4P" } else { &[] };
+    let art: &[u8] = esx.as_ref().map_or(&[], |e| &e.raw);
+    let crc = crc32(&[prg, chr, art, wiring]);
 
     Ok(RomInfo {
         mapper,
@@ -450,7 +452,8 @@ pub fn parse(bytes: &[u8]) -> Result<RomInfo, RomError> {
         battery,
         mirroring,
         region,
-        four_score,
+        four_score: matches!(device, 2 | 3),
+        famicom_adapter,
         crc32: crc,
         trainer,
         esx,

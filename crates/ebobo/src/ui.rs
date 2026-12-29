@@ -12,7 +12,7 @@ use ebobo_net::{
     Stage, CODE_ALPHABET, CODE_LEN, EMPTY_SEAT,
 };
 
-use crate::app::slots;
+use crate::app::{invite, party, slots};
 use crate::canvas::{Canvas, Color, Font};
 use crate::cards::{self, Cards};
 use crate::config::{is_steam_deck, Config, ScreenMode, SpriteLimit};
@@ -36,13 +36,19 @@ pub enum UiAction {
     PlaySolo(RomEntry),
     HostRoom(RomEntry),
     /// Normalised room code.
-    JoinRoom(String),
+    JoinRoom(invite::Invite),
+    WatchRoom(invite::Invite),
+    RequestSeat,
     /// Host by IP on `Config::direct_port`.
     HostDirect(RomEntry),
+    ChangeGame(RomEntry),
+    SelectCompany(u32),
+    TransferHost(ebobo_net::PeerId),
     /// `host:port` as typed (port defaults to 7777 when omitted).
     JoinDirect(String),
     /// Host pressed Start in the lobby.
     StartLobbyGame,
+    CopyInvite,
     LeaveLobby,
     /// Host changed what the game starts from in the lobby: an index into the options given
     /// to `Ui::set_resume_options`, `None` = a new game.
@@ -63,6 +69,9 @@ pub enum UiAction {
     LeaveGame,
     /// Host: take everyone from the running online game back to the room.
     BackToRoom,
+    RewindAll,
+    SaveClip,
+    PlayClip,
     /// `UiCtx::config` was edited; the app saves it and applies scale/volume/fullscreen.
     ConfigChanged,
     Rescan,
@@ -118,6 +127,11 @@ pub enum Text {
     PeerInterrupted,
     PeerLeft,
     Desync,
+    WaitForRewind,
+    RestoringParty,
+    ClipSaved,
+    NoClip,
+    SavingClip,
     StateSaved,
     StateLoaded,
     NoQuickSave,
@@ -162,8 +176,11 @@ pub enum Text {
     /// A game's file was deleted / could not be deleted.
     FileDeleted,
     CantDelete,
-    /// The room code went to the clipboard.
-    CodeCopied,
+    /// The room link went to the clipboard.
+    LinkCopied,
+    CopyFailed,
+    BadInvite,
+    InviteBusy,
     /// A solo game started from the moment it was left at.
     Continued,
 }
@@ -243,17 +260,8 @@ fn wrap(text: &str, cols: usize) -> Vec<String> {
     lines
 }
 
-/// The shortcut that copies a room code on this platform.
+/// The shortcut that copies a room link on this platform.
 const COPY_KEYS: &str = if cfg!(target_os = "macos") { "Cmd+C" } else { "Ctrl+C" };
-
-/// The line under a room code: "Tell friends the code", plus the copy shortcut in brackets
-/// when the player is on a keyboard.
-fn tell_code_line(text: &str, keys: Option<&str>) -> String {
-    match keys {
-        Some(keys) => format!("{text} ({keys})"),
-        None => text.to_string(),
-    }
-}
 
 /// Full-width hit region of a row whose text sits at `y`, `step` px pitch, at least `MIN_TAP`
 /// tall and centred on the text like the accent bar.
@@ -270,11 +278,13 @@ enum Purpose {
     Solo,
     Host,
     Direct,
+    Change,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
     Addr,
+    Company,
     Nick,
     Server,
     /// The library's search text.
@@ -285,6 +295,7 @@ enum Field {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
+    Watch(WatchState),
     Main,
     Picker(Purpose),
     Code,
@@ -296,7 +307,18 @@ enum Screen {
     /// Settings ▸ Advanced ▸ Network check.
     NetCheck,
     Lobby,
+    RoomGame,
     Pause,
+}
+
+/// A viewer is still connected to the room, but has no game inputs or player slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchState {
+    Lobby,
+    Waiting,
+    Full,
+    Available,
+    Requesting,
 }
 
 impl Screen {
@@ -309,10 +331,11 @@ impl Screen {
             Screen::ByIp => 3,
             Screen::Field(_) => 4,
             Screen::Settings => 5,
-            Screen::Lobby => 6,
+            Screen::Lobby | Screen::Watch(_) => 6,
             Screen::Pause => 7,
             Screen::Advanced => 8,
             Screen::NetCheck => 9,
+            Screen::RoomGame => 10,
         }
     }
 }
@@ -376,6 +399,7 @@ impl Item {
 /// so the selection stays on the same row while players come, go and change seats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoomRow {
+    Game,
     Resume,
     Saves,
     Players,
@@ -392,6 +416,7 @@ impl RoomRow {
             RoomRow::Players => 2,
             RoomRow::Start => 3,
             RoomRow::Seat(k) => 4 + k,
+            RoomRow::Game => 8,
         }
     }
 }
@@ -408,22 +433,32 @@ fn saves_label(p: SavePolicy) -> S {
 }
 
 const MAIN_ITEMS: [S; 6] = [S::CreateRoom, S::JoinByCode, S::PlaySolo, S::ByIp, S::Settings, S::Quit];
-const PAUSE_SOLO: [S; 6] = [S::Resume, S::Slot, S::SaveState, S::LoadState, S::Reset, S::ExitToMenu];
-const PAUSE_NET: [S; 5] = [S::Resume, S::SaveAll, S::LoadAll, S::ResetAll, S::ExitGame];
+const PAUSE_SOLO: [S; 8] = [S::Resume, S::Slot, S::SaveState, S::LoadState, S::Reset, S::SaveClip, S::PlayClip, S::ExitToMenu];
+const PAUSE_NET: [S; 7] = [S::Resume, S::SaveAll, S::LoadAll, S::ResetAll, S::SaveClip, S::PlayClip, S::ExitGame];
+const PAUSE_HOST: [S; 9] = [S::Resume, S::SaveAll, S::LoadAll, S::ResetAll, S::RewindAll, S::SaveClip, S::PlayClip, S::RoomAll, S::ExitGame];
 const DELAYS: [Option<u8>; 7] = [None, Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
 
-/// Rows of the pause menu: the solo ones, or the online ones with "Back to the room" before
-/// the exit row for the host.
-fn pause_items(game: Option<&GameView>) -> Vec<S> {
+fn pause_items(game: Option<&GameView>) -> &'static [S] {
     match game {
-        Some(g) if g.netplay => {
-            let mut items = PAUSE_NET.to_vec();
-            if g.host {
-                items.insert(items.len() - 1, S::BackToRoom);
-            }
-            items
-        }
-        _ => PAUSE_SOLO.to_vec(),
+        Some(g) if g.netplay && g.host => &PAUSE_HOST,
+        Some(g) if g.netplay => &PAUSE_NET,
+        _ => &PAUSE_SOLO,
+    }
+}
+
+/// Local devices, not player seats. A quick tap stays visible across redraws.
+#[derive(Clone, Copy)]
+struct PadLight {
+    id: u32,
+    kind: PadKind,
+    lit_until: Option<f32>,
+}
+
+fn triggers(kind: PadKind) -> [&'static str; 2] {
+    match kind {
+        PadKind::PlayStation | PadKind::SteamDeck => ["L2", "R2"],
+        PadKind::Nintendo => ["ZL", "ZR"],
+        PadKind::Xbox | PadKind::Generic => ["LT", "RT"],
     }
 }
 
@@ -522,8 +557,9 @@ struct Press {
 pub struct Ui {
     lang: Lang,
     stack: Vec<Screen>,
-    sel: [usize; 10],
-    /// The library screen (one state for the three purposes).
+    sel: [usize; 11],
+    groups: party::Groups,
+    /// The library screen shares one selection across all pickers.
     cards: Cards,
     /// The games list handed to `cards`, kept empty between frames for its allocation.
     games: Vec<cards::Game<'static>>,
@@ -542,7 +578,8 @@ pub struct Ui {
     /// key or a tap on the box keeps the text to add to.
     field_all: bool,
     /// Last room code sent to join; pre-filled on the next code entry (kept after a failure).
-    last_code: Option<String>,
+    last_code: Option<invite::Invite>,
+    code_server: Option<String>,
     modal: Option<Modal>,
     /// The open menu of a library game; only it takes input while it is open.
     menu: Option<GameMenu>,
@@ -567,6 +604,9 @@ pub struct Ui {
     /// (`None` = a new game). Empty for guests and when nothing was saved.
     resume_options: Vec<ResumeInfo>,
     resume_pick: Option<usize>,
+    pad_lights: Vec<PadLight>,
+    /// Scroll the strip only when a controller beyond its four visible places speaks.
+    pad_offset: usize,
     /// Pictures and names of the library's cards.
     art: Art,
     /// Favourites and play history.
@@ -589,7 +629,8 @@ impl Ui {
         Ui {
             lang,
             stack: Vec::new(),
-            sel: [0; 10],
+            sel: [0; 11],
+            groups: party::Groups::default(),
             cards: Cards::new(),
             games: Vec::new(),
             notes: Vec::new(),
@@ -601,6 +642,7 @@ impl Ui {
             field: String::new(),
             field_all: false,
             last_code: None,
+            code_server: None,
             modal: None,
             menu: None,
             toasts: Vec::new(),
@@ -615,6 +657,8 @@ impl Ui {
             osk_wanted: false,
             resume_options: Vec::new(),
             resume_pick: None,
+            pad_lights: Vec::new(),
+            pad_offset: 0,
             art,
             shelf,
         }
@@ -675,8 +719,51 @@ impl Ui {
     /// the host and on "Players here" for a guest (see `room_sel`).
     pub fn show_lobby(&mut self) {
         self.stack = vec![Screen::Lobby];
+        self.menu = None;
+        self.modal = None;
+        // Don't interpret a click on the viewer strip as a lobby control on admission.
+        self.regions.clear();
+        self.pad_lights.clear();
+        self.pad_offset = 0;
         self.sel[Screen::Lobby.slot()] = usize::MAX;
         self.press = None;
+    }
+
+    pub fn show_watch(&mut self, state: WatchState) {
+        if self.stack.last() != Some(&Screen::Watch(state)) {
+            self.press = None;
+            self.regions.clear();
+            self.stack.clear();
+            self.stack.push(Screen::Watch(state));
+        }
+    }
+
+    /// Feed once per poll. A test never takes a seat, even for an unassigned pad.
+    pub fn lobby_pad_test<'a>(&mut self, pads: impl Iterator<Item = (u32, &'a PadInfo, bool)>) {
+        if self.stack.last() != Some(&Screen::Lobby) {
+            return;
+        }
+        let mut count = 0;
+        for (i, (id, info, active)) in pads.enumerate() {
+            // New pads append; a disconnect can only shift survivors to the left.
+            let lit_until = if active {
+                if i < self.pad_offset || i >= self.pad_offset + 4 {
+                    self.pad_offset = i.saturating_sub(3);
+                }
+                Some(self.clock + 0.18)
+            } else {
+                self.pad_lights[i..].iter().find(|p| p.id == id).and_then(|p| p.lit_until)
+            };
+            let light = PadLight { id, kind: info.kind, lit_until };
+            if let Some(place) = self.pad_lights.get_mut(i) {
+                *place = light;
+            } else {
+                self.pad_lights.push(light);
+            }
+            count += 1;
+        }
+        self.pad_lights.truncate(count);
+        self.pad_offset = self.pad_offset.min(count.saturating_sub(4));
     }
 
     /// Pause menu over the running game (solo pauses; netplay keeps running underneath).
@@ -778,6 +865,11 @@ impl Ui {
             Text::PeerInterrupted => S::PeerInterrupted,
             Text::PeerLeft => S::PeerLeft,
             Text::Desync => S::Desync,
+            Text::WaitForRewind => S::WaitForRewind,
+            Text::RestoringParty => S::RestoringParty,
+            Text::ClipSaved => S::ClipSaved,
+            Text::NoClip => S::NoClip,
+            Text::SavingClip => S::SavingClip,
             Text::StateSaved => S::StateSaved,
             Text::StateLoaded => S::StateLoaded,
             Text::CantOpenRomOnline => S::NoRomOnline,
@@ -807,7 +899,10 @@ impl Ui {
             Text::BackInRoomByHost => S::BackInRoomByHost,
             Text::FileDeleted => S::FileDeleted,
             Text::CantDelete => S::CantDelete,
-            Text::CodeCopied => S::CodeCopied,
+            Text::LinkCopied => S::LinkCopied,
+            Text::CopyFailed => S::CopyFailed,
+            Text::BadInvite => S::BadInvite,
+            Text::InviteBusy => S::InviteBusy,
             Text::Continued => S::Continued,
         })
     }
@@ -899,6 +994,12 @@ impl Ui {
             }
             Screen::Picker(purpose) => self.update_picker(purpose, input, ctx, dt),
             Screen::Code => self.update_code(input),
+            Screen::Watch(state) => {
+                if nav.back {
+                    return Some(UiAction::LeaveLobby);
+                }
+                (nav.confirm && state == WatchState::Available).then_some(UiAction::RequestSeat)
+            }
             Screen::ByIp => {
                 if nav.back {
                     self.pop();
@@ -914,12 +1015,16 @@ impl Ui {
             Screen::Settings => self.update_settings(&nav, ctx),
             Screen::Advanced => self.update_advanced(&nav, ctx),
             Screen::NetCheck => self.update_net_check(&nav),
+            Screen::RoomGame => self.update_room_game(ctx.lobby?, &nav),
             Screen::Lobby => {
                 if nav.back {
                     self.ask_leave(S::LeaveRoom, UiAction::LeaveLobby);
                     return None;
                 }
                 let lobby = ctx.lobby?;
+                if nav.search && lobby.code.is_some() && lobby.stage == Stage::Lobby {
+                    return Some(UiAction::CopyInvite);
+                }
                 let rows = self.room_rows(lobby);
                 if rows.is_empty() {
                     return None;
@@ -935,6 +1040,14 @@ impl Ui {
                 let row = rows[pos];
                 self.sel[Screen::Lobby.slot()] = row.id();
                 match row {
+                    RoomRow::Game => {
+                        if nav.confirm {
+                            self.groups = party::Groups::load();
+                            self.sel[Screen::RoomGame.slot()] = 0;
+                            self.push(Screen::RoomGame);
+                        }
+                        None
+                    }
                     RoomRow::Seat(k) => {
                         // The selection follows the moved seat.
                         if nav.left && k > 0 {
@@ -1011,8 +1124,22 @@ impl Ui {
                         }
                         return None;
                     }
-                    S::Reset | S::ResetAll => UiAction::Reset,
-                    S::BackToRoom => UiAction::BackToRoom,
+                    S::Reset => UiAction::Reset,
+                    S::ResetAll => {
+                        self.ask(S::ResetAllQ, Vec::new(), Confirm { action: UiAction::Reset, yes: S::Reset, no: S::Cancel });
+                        return None;
+                    }
+                    S::RoomAll => {
+                        let lines = wrap(self.t(S::RoomResume), 27);
+                        self.ask(S::RoomAllQ, lines, Confirm { action: UiAction::BackToRoom, yes: S::BackToRoom, no: S::Cancel });
+                        return None;
+                    }
+                    S::RewindAll => {
+                        self.ask(S::RewindAllQ, Vec::new(), Confirm { action: UiAction::RewindAll, yes: S::RewindAll, no: S::Cancel });
+                        return None;
+                    }
+                    S::SaveClip => UiAction::SaveClip,
+                    S::PlayClip => UiAction::PlayClip,
                     _ if netplay => {
                         self.ask_leave(S::LeaveGameQ, UiAction::LeaveGame);
                         return None;
@@ -1029,7 +1156,7 @@ impl Ui {
     pub fn draw(&mut self, canvas: &mut Canvas, font: &mut Font, ctx: &UiCtx, input: &InputFrame) {
         let top = self.stack.last().copied();
         let visible = self.is_visible();
-        if visible {
+        if visible && !matches!(top, Some(Screen::Watch(_))) {
             if ctx.game.is_some() {
                 // Dark enough that grey lines (the game's name, rows that cannot be chosen)
                 // read over a white picture too.
@@ -1046,14 +1173,20 @@ impl Ui {
         h.clear();
         match top {
             Some(Screen::Main) => self.draw_main(canvas, font, ctx, &mut h),
-            Some(Screen::Picker(p)) => self.draw_picker(canvas, font, ctx, p),
-            Some(Screen::Code) => self.draw_code(canvas, font, &mut h),
+            Some(Screen::Picker(p)) => self.draw_picker(canvas, font, ctx, p, &mut h),
+            Some(Screen::Code) => self.draw_code(canvas, font, input.hint_kind, &mut h),
+            Some(Screen::Watch(state)) => self.draw_watch(canvas, font, state, ctx.lobby),
             Some(Screen::ByIp) => self.draw_by_ip(canvas, font, ctx, &mut h),
             Some(Screen::Field(f)) => self.draw_field(canvas, font, f),
             Some(Screen::Settings) => self.draw_settings(canvas, font, ctx, input.hint_kind, &mut h),
             Some(Screen::Advanced) => self.draw_advanced(canvas, font, ctx, &mut h),
             Some(Screen::NetCheck) => self.draw_net_check(canvas, font),
-            Some(Screen::Lobby) => self.draw_lobby(canvas, font, ctx, input.hint_kind.is_none(), &mut h),
+            Some(Screen::RoomGame) => {
+                if let Some(lobby) = ctx.lobby {
+                    self.draw_room_game(canvas, font, lobby, &mut h);
+                }
+            }
+            Some(Screen::Lobby) => self.draw_lobby(canvas, font, ctx, input.hint_kind, &mut h),
             Some(Screen::Pause) => self.draw_pause(canvas, font, ctx, input.hint_kind, &mut h),
             None => {
                 if let Some(game) = &ctx.game {
@@ -1155,7 +1288,7 @@ impl Ui {
 
     /// Mouse/touch on the regions of the last drawn frame: a press selects what it lands on,
     /// a release on the same region returns the button it stands for, a release elsewhere
-    /// cancels. The library has no regions but its hint bar: it reads the pointer itself.
+    /// cancels. The library reads the pointer itself outside its header and hint bar.
     fn pointer(&mut self, input: &InputFrame) -> Nav {
         let mut out = Nav::default();
         for ev in &input.pointer {
@@ -1261,10 +1394,12 @@ impl Ui {
     }
 
     fn open_code(&mut self) {
+        self.sel[Screen::Code.slot()] = 0;
         self.code = [None; CODE_LEN];
         self.code_cur = 0;
+        self.code_server = self.last_code.as_ref().and_then(|last| last.server.clone());
         if let Some(last) = &self.last_code {
-            for (cell, ch) in self.code.iter_mut().zip(last.bytes()) {
+            for (cell, ch) in self.code.iter_mut().zip(last.code.bytes()) {
                 *cell = CODE_ALPHABET.iter().position(|&b| b == ch).map(|i| i as u8);
             }
             self.code_cur = CODE_LEN - 1;
@@ -1279,7 +1414,7 @@ impl Ui {
         self.push(Screen::Field(field));
         self.open_osk(match field {
             Field::Addr => Charset::Address,
-            Field::Nick | Field::Search | Field::Rename(_) => Charset::Nickname,
+            Field::Nick | Field::Search | Field::Rename(_) | Field::Company => Charset::Nickname,
             Field::Server => Charset::Url,
         });
     }
@@ -1392,9 +1527,10 @@ impl Ui {
                     Purpose::Solo => UiAction::PlaySolo(entry),
                     Purpose::Host => UiAction::HostRoom(entry),
                     Purpose::Direct => UiAction::HostDirect(entry),
+                    Purpose::Change => UiAction::ChangeGame(entry),
                 })
             }
-            cards::Action::Rescan => Some(UiAction::Rescan),
+            cards::Action::Rescan => (!ctx.scanning).then_some(UiAction::Rescan),
             cards::Action::Back => {
                 self.pop();
                 None
@@ -1410,7 +1546,7 @@ impl Ui {
                     key: ebobo_art::Key { system: entry.system, crc32: entry.crc32 },
                     path: entry.path.clone(),
                     name: entry.name.clone(),
-                    online: (purpose == Purpose::Solo).then(|| entry.clone()),
+                    online: (purpose == Purpose::Solo && entry.supported).then(|| entry.clone()),
                     sel: 0,
                 });
                 self.press = None;
@@ -1492,6 +1628,7 @@ impl Ui {
     fn put_code_char(&mut self, c: char) {
         let c = c.to_ascii_uppercase();
         if let Some(idx) = CODE_ALPHABET.iter().position(|&b| b as char == c) {
+            self.code_server = None;
             self.code[self.code_cur] = Some(idx as u8);
             self.code_cur = (self.code_cur + 1).min(CODE_LEN - 1);
         }
@@ -1499,7 +1636,11 @@ impl Ui {
 
     fn update_code(&mut self, input: &InputFrame) -> Option<UiAction> {
         let nav = input.nav;
+        if nav.prev_tab || nav.next_tab {
+            self.sel[Screen::Code.slot()] ^= 1;
+        }
         if input.backspace {
+            self.code_server = None;
             if self.code[self.code_cur].is_some() {
                 self.code[self.code_cur] = None;
             } else if self.code_cur > 0 {
@@ -1511,17 +1652,27 @@ impl Ui {
             return None;
         }
         if let Some(paste) = &input.paste {
-            match normalize_code(paste) {
-                Some(code) => {
-                    self.code_cur = 0;
-                    code.chars().for_each(|c| self.put_code_char(c));
-                }
-                None => paste.chars().for_each(|c| self.put_code_char(c)),
+            let paste = paste.trim();
+            if invite::is_url(paste) || paste.contains("://") {
+                let Some(invite) = invite::parse(paste) else {
+                    self.toast(self.t(S::BadInvite));
+                    return None;
+                };
+                self.code_cur = 0;
+                invite.code.chars().for_each(|c| self.put_code_char(c));
+                self.code_server = invite.server;
+            } else if let Some(code) = normalize_code(paste) {
+                self.code_cur = 0;
+                code.chars().for_each(|c| self.put_code_char(c));
+            } else {
+                self.toast(self.t(S::BadCode));
+                return None;
             }
         }
         input.text.chars().for_each(|c| self.put_code_char(c));
         let len = CODE_ALPHABET.len() as u8;
         if nav.up || nav.down {
+            self.code_server = None;
             let cur = &mut self.code[self.code_cur];
             *cur = Some(match (*cur, nav.up) {
                 (None, true) => 0,
@@ -1536,10 +1687,15 @@ impl Ui {
         if nav.right {
             self.code_cur = (self.code_cur + 1).min(CODE_LEN - 1);
         }
-        if nav.confirm && self.code.iter().all(Option::is_some) {
-            let code = self.code_string();
-            self.last_code = Some(code.clone());
-            return Some(UiAction::JoinRoom(code));
+        if nav.confirm {
+            if let Some(empty) = self.code.iter().position(Option::is_none) {
+                self.code_cur = empty;
+                self.toast(self.t(S::BadCode));
+                return None;
+            }
+            let room = invite::Invite { code: self.code_string(), server: self.code_server.take() };
+            self.last_code = Some(room.clone());
+            return Some(if self.watch_selected() { UiAction::WatchRoom(room) } else { UiAction::JoinRoom(room) });
         }
         None
     }
@@ -1569,6 +1725,7 @@ impl Ui {
         }
         let max = match field {
             Field::Nick => NICK_MAX,
+            Field::Company => party::NAME_MAX,
             Field::Search => 24,
             Field::Rename(_) => ebobo_art::shelf::NAME_MAX,
             Field::Addr | Field::Server => 200,
@@ -1589,6 +1746,22 @@ impl Ui {
         }
         let value = self.field.trim().to_string();
         match field {
+            Field::Company => {
+                if value.is_empty() {
+                    return None;
+                }
+                match self.groups.add(value) {
+                    Ok(id) => {
+                        self.pop();
+                        self.sel[Screen::RoomGame.slot()] = 1;
+                        Some(UiAction::SelectCompany(id))
+                    }
+                    Err(_) => {
+                        self.error(if self.lang == Lang::Ru { "Не удалось сохранить группу" } else { "Could not save group" });
+                        None
+                    }
+                }
+            }
             Field::Addr => {
                 if value.is_empty() {
                     return None;
@@ -1662,7 +1835,7 @@ impl Ui {
             Item::value(self.t(S::Ambient), onoff(cfg.ambient), true),
             Item::value(self.t(S::Volume), format!("{}%", (cfg.volume * 100.0).round() as u32), true),
             Item::value(self.t(S::Language), if self.lang == Lang::Ru { "Русский" } else { "English" }.to_string(), true),
-            Item::new(self.t(S::Advanced)),
+            Item::value(self.t(S::Advanced), ">".to_string(), false),
         ]
     }
 
@@ -1690,6 +1863,7 @@ impl Ui {
             Item::value(self.t(S::AutoUpdate), self.t(if cfg.auto_update { S::On } else { S::Off }).to_string(), true),
             Item::value(self.t(S::OnlineArt), self.t(if cfg.online_art { S::On } else { S::Off }).to_string(), true),
             Item::value(self.t(S::InputDelay), delay, true),
+            Item::value(self.t(S::RunAhead), self.t(if cfg.run_ahead { S::On } else { S::Off }).to_string(), true),
         ]
     }
 
@@ -1718,7 +1892,7 @@ impl Ui {
                 self.open_field(Field::Nick, nick);
                 None
             }
-            9 if confirm.is_some() => {
+            9 if confirm.is_some() || nav.right => {
                 self.sel[Screen::Advanced.slot()] = 0;
                 self.push(Screen::Advanced);
                 None
@@ -1773,7 +1947,7 @@ impl Ui {
             self.pop();
             return None;
         }
-        let confirm = self.menu_step(Screen::Advanced, 8, nav);
+        let confirm = self.menu_step(Screen::Advanced, 9, nav);
         let cfg = &mut *ctx.config;
         match self.sel[Screen::Advanced.slot()] {
             0 => {
@@ -1816,6 +1990,10 @@ impl Ui {
                 cfg.input_delay = DELAYS[(i + delta).rem_euclid(DELAYS.len() as i32) as usize];
                 Some(UiAction::ConfigChanged)
             }
+            8 if confirm.is_some() || nav.left || nav.right => {
+                cfg.run_ahead = !cfg.run_ahead;
+                Some(UiAction::ConfigChanged)
+            }
             _ => None,
         }
     }
@@ -1840,6 +2018,75 @@ impl Ui {
         None
     }
 
+    fn host_candidates(lobby: &LobbyStatus) -> impl Iterator<Item = &ebobo_net::PlayerInfo> {
+        lobby.players.iter().filter(move |p| {
+            lobby.code.is_some() && p.id != lobby.host_id && !p.away && p.rom == RomState::Have && lobby.order.contains(&p.id)
+        })
+    }
+
+    // With only the default group, show New group directly, not a second
+    // entry that looks like a selector but opens the same name field.
+    fn room_game_rows(&self, lobby: &LobbyStatus) -> usize {
+        if lobby.regrouped {
+            1
+        } else if lobby.company_id == 0 && self.groups.next(0, false) == 0 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn update_room_game(&mut self, lobby: &LobbyStatus, nav: &Nav) -> Option<UiAction> {
+        if nav.back || !lobby.is_host {
+            self.pop();
+            return None;
+        }
+        let base = self.room_game_rows(lobby);
+        let screen = Screen::RoomGame;
+        let confirmed = self.menu_step(screen, base + Self::host_candidates(lobby).count(), nav);
+        if base == 3 && self.sel[screen.slot()] == 1 && (nav.left || nav.right || nav.confirm) {
+            return Some(UiAction::SelectCompany(self.groups.next(lobby.company_id, nav.left)));
+        }
+        match confirmed? {
+            0 => self.push(Screen::Picker(Purpose::Change)),
+            i if i < base => self.open_field(Field::Company, String::new()),
+            i => {
+                let peer = Self::host_candidates(lobby).nth(i.checked_sub(base)?)?;
+                let title = if self.lang == Lang::Ru { "Передать комнату?" } else { "Transfer host?" };
+                self.modal = Some(Modal {
+                    title: title.into(),
+                    lines: vec![trunc(&peer.name, 24)],
+                    confirm: Some(Confirm { action: UiAction::TransferHost(peer.id), yes: S::Ok, no: S::Back }),
+                    sel: 1,
+                });
+            }
+        }
+        None
+    }
+
+    fn draw_room_game(&self, c: &mut Canvas, f: &mut Font, lobby: &LobbyStatus, h: &mut Vec<(Area, Hit)>) {
+        let ru = self.lang == Lang::Ru;
+        let game = lobby.rom_name.as_deref().unwrap_or_default();
+        f.draw_centered(c, 24, &trunc(game, 30), WHITE, 1);
+        let mut items = vec![Item::new(if ru { "Сменить игру" } else { "Change game" })];
+        if !lobby.regrouped {
+            if self.room_game_rows(lobby) == 3 {
+                let group = match lobby.company_id {
+                    0 => (if ru { "Общая" } else { "Default" }).to_owned(),
+                    id => self.groups.name(id).map(str::to_owned).unwrap_or_else(|| format!("#{id:08x}")),
+                };
+                items.push(Item::value(if ru { "Группа" } else { "Group" }, group, true));
+            }
+            items.push(Item::new(if ru { "Новая группа" } else { "New group" }));
+            let note = if ru { "У каждой группы свои сохранения" } else { "Each group has its own saves" };
+            f.draw_centered(c, 40, note, SEC, 1);
+        }
+        for peer in Self::host_candidates(lobby) {
+            items.push(Item::value(if ru { "Передать" } else { "Make host" }, trunc(&peer.name, 15), false));
+        }
+        Self::draw_rows(c, f, &items, self.sel[Screen::RoomGame.slot()], 68, 20, h);
+    }
+
     fn lobby_block(&self, lobby: &LobbyStatus) -> Option<S> {
         if lobby.can_start {
             None
@@ -1862,6 +2109,7 @@ impl Ui {
             return vec![RoomRow::Players];
         }
         let mut rows: Vec<RoomRow> = (0..lobby.order.len()).map(RoomRow::Seat).collect();
+        rows.push(RoomRow::Game);
         // A room back from a game continues it; nothing to pick.
         if !self.resume_options.is_empty() && !lobby.regrouped {
             rows.push(RoomRow::Resume);
@@ -1934,14 +2182,25 @@ impl Ui {
             f.draw_centered(c, 70, &self.t(S::UpdatingTo).replace("{name}", v), ACCENT, 1);
         }
         let items: Vec<Item> = MAIN_ITEMS.iter().map(|s| Item::new(self.t(*s))).collect();
-        Self::draw_rows(c, f, &items, self.sel[Screen::Main.slot()], 88, 16, h);
+        let selected = self.sel[Screen::Main.slot()];
+        Self::draw_rows(c, f, &items, selected, 88, 16, h);
+        let hint = match MAIN_ITEMS[selected] {
+            S::CreateRoom | S::PlaySolo if ctx.library.is_empty() && ctx.scanning => S::Scanning,
+            S::CreateRoom | S::PlaySolo if ctx.library.is_empty() => S::HomeAddGames,
+            S::CreateRoom => S::HomeHost,
+            S::PlaySolo => S::HomeLibrary,
+            S::JoinByCode => S::HomeJoin,
+            S::Settings => S::HomeSettings,
+            _ => return,
+        };
+        f.draw_centered(c, 192, self.t(hint), SEC, 1);
     }
 
     /// The library of cards; with no games at all also where to put them.
-    fn draw_picker(&mut self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, purpose: Purpose) {
+    fn draw_picker(&mut self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, purpose: Purpose, h: &mut Vec<(Area, Hit)>) {
         let title = self.t(match purpose {
             Purpose::Solo => S::PickRomSolo,
-            Purpose::Host => S::PickRomHost,
+            Purpose::Host | Purpose::Change => S::PickRomHost,
             Purpose::Direct => S::PickRomDirect,
         });
         let lib = ctx.library;
@@ -1950,10 +2209,15 @@ impl Ui {
         fill_games(&mut games, lib, &self.notes);
         self.cards.draw(c, f, &games, &self.shelf, &mut self.art, self.lang, title, ctx.scanning, self.now);
         self.games = recycle(games);
+        let back = Hit::Key(Key::Back);
+        let pressed = self.press.is_some_and(|p| p.hit == back);
+        c.fill_rect(4, 2, 16, 12, if pressed { ACCENT } else { PANEL });
+        f.draw(c, 8, 4, "<", WHITE, 1);
+        h.push((Area { x: 0, y: 0, w: 24, h: 15 }, back));
         if lib.is_empty() {
             if ctx.scanning {
                 let base = self.t(S::Scanning);
-                f.draw(c, 64, 60, &format!("{base}{}", self.ticker()), WARN, 1);
+                f.draw(c, 96, 124, &format!("{base}{}", self.ticker()), WARN, 1);
             }
             // On Windows `~` means nothing and there is no Steam Deck: the real folders are
             // named, cut from the left when longer than the line (28 characters).
@@ -1972,9 +2236,60 @@ impl Ui {
         }
     }
 
-    fn draw_code(&self, c: &mut Canvas, f: &mut Font, h: &mut Vec<(Area, Hit)>) {
-        f.draw_centered(c, 32, self.t(S::EnterCode), WHITE, 1);
-        f.draw_centered(c, 48, self.t(S::CodeHint), SEC, 1);
+    fn watch_selected(&self) -> bool {
+        self.sel[Screen::Code.slot()] == 1
+    }
+
+    fn draw_watch(&self, c: &mut Canvas, f: &mut Font, state: WatchState, lobby: Option<&LobbyStatus>) {
+        if matches!(state, WatchState::Lobby | WatchState::Waiting) {
+            if let Some(code) = lobby.and_then(|l| l.code.as_deref()) {
+                f.draw_centered(c, 88, code, WHITE, 2);
+            }
+            let message = if state == WatchState::Lobby { S::WaitHost } else { S::WaitingForVideo };
+            f.draw_centered(c, 120, self.t(message), SEC, 1);
+        }
+        // Keep the picture clear except for a single line of controls. Only offer
+        // a seat on a fresh frame from the host, never on a frozen last picture.
+        c.fill_rect(0, 224, 256, 16, SHADE);
+        let status = match state {
+            WatchState::Lobby | WatchState::Waiting | WatchState::Available => S::Watching,
+            WatchState::Full => S::SeatsFull,
+            WatchState::Requesting => S::RequestingSeat,
+        };
+        let text = self.t(status);
+        f.draw(c, 248 - f.width(text, 1), 231, text, WHITE, 1);
+    }
+
+    fn draw_code(&self, c: &mut Canvas, f: &mut Font, kind: Option<PadKind>, h: &mut Vec<(Area, Hit)>) {
+        f.draw_centered(c, 6, self.t(S::EnterCode), WHITE, 1);
+        // Keep both roles reachable above the on-screen keyboard. Tab and either
+        // shoulder pass through the keyboard; confirm still submits the code.
+        for (i, label) in [S::Join, S::Watch].into_iter().enumerate() {
+            let x = if i == 0 { 12 } else { 156 };
+            let area = Area { x, y: 20, w: 88, h: 20 };
+            let selected = i == self.sel[Screen::Code.slot()];
+            let key = if i == 0 { Key::PrevTab } else { Key::NextTab };
+            if !selected {
+                h.push((area, Hit::Key(key)));
+            }
+            let pressed = self.press.is_some_and(|p| p.hit == Hit::Key(key));
+            c.fill_rect(x, area.y, area.w, area.h, if selected || pressed { DIS_BAR } else { PANEL });
+            if selected {
+                c.fill_rect(x, 38, area.w, 2, ACCENT);
+            }
+            let text = self.t(label);
+            f.draw(c, x + (area.w - f.width(text, 1)) / 2, 26, text, if selected { WHITE } else { SEC }, 1);
+        }
+        let gw = glyph_width(f, kind, Glyph::Shoulders, false);
+        draw_glyph(c, f, (256 - gw) / 2, 26, kind, Glyph::Shoulders, false);
+        let hint = self.code_server.as_deref().unwrap_or_else(|| {
+            self.t(if self.watch_selected() { S::WatchHint } else { S::CodeHint })
+        });
+        if hint.len() > 30 && self.code_server.is_some() {
+            f.draw_centered(c, 48, &trunc_left(hint, 30), SEC, 1);
+        } else {
+            f.draw_centered(c, 48, hint, SEC, 1);
+        }
         let osk = self.osk_shown();
         let (bw, gap) = (28, 8);
         let x0 = (256 - (bw * CODE_LEN as i32 + gap * (CODE_LEN as i32 - 1))) / 2;
@@ -2004,9 +2319,16 @@ impl Ui {
         }
         if !osk {
             let complete = self.code.iter().all(Option::is_some);
-            let mut join = Item::new(self.t(S::Join));
+            let mut join = Item::new(self.t(if self.watch_selected() { S::Watch } else { S::Join }));
             join.disabled = !complete;
+            let first = h.len();
             Self::draw_rows(c, f, &[join], 0, 144, 16, h);
+            // Row selection is reserved for the role, not the submit button.
+            if complete {
+                for (_, hit) in &mut h[first..] {
+                    *hit = Hit::Key(Key::Confirm);
+                }
+            }
         }
     }
 
@@ -2023,13 +2345,14 @@ impl Ui {
     }
 
     fn draw_field(&self, c: &mut Canvas, f: &mut Font, field: Field) {
-        let title = self.t(match field {
-            Field::Addr => S::AddrTitle,
-            Field::Nick => S::NickTitle,
-            Field::Server => S::ServerTitle,
-            Field::Search => S::Search,
-            Field::Rename(_) => S::RenameTitle,
-        });
+        let title = match field {
+            Field::Company => if self.lang == Lang::Ru { "Название группы" } else { "Group name" },
+            Field::Addr => self.t(S::AddrTitle),
+            Field::Nick => self.t(S::NickTitle),
+            Field::Server => self.t(S::ServerTitle),
+            Field::Search => self.t(S::Search),
+            Field::Rename(_) => self.t(S::RenameTitle),
+        };
         // A game's name has a second line saying what an empty field does, like the room
         // code's hint: above the box, clear of the built-in keyboard and the toasts over it.
         let renaming = matches!(field, Field::Rename(_));
@@ -2075,35 +2398,24 @@ impl Ui {
         }
     }
 
-    /// The fixed gamepad layout in `kind`'s labels at (16, `*y`): face buttons, then
-    /// shoulders (turbo) on the same line when they fit, else on the next. Advances `*y`
-    /// past the drawn lines.
+    /// One line even with four connected pads: leave room for the first-press hint.
     fn draw_pad_legend(&self, c: &mut Canvas, f: &mut Font, kind: PadKind, y: &mut i32) {
-        let gap = f.width("   ", 1);
+        let gap = f.width(" ", 1);
         let mut x = 16;
-        if kind == PadKind::PlayStation {
-            for (a, b, col_a, col_b, label) in [(&PS_CROSS, &PS_TRIANGLE, PS_BLUE, PS_GREEN, " = A"), (&PS_CIRCLE, &PS_SQUARE, PS_RED, PS_PINK, " = B")] {
-                bitmap(c, x, *y, a, 8, col_a);
-                bitmap(c, x + 10, *y, b, 8, col_b);
-                x += 18;
-                f.draw(c, x, *y, label, SEC, 1);
-                x += f.width(label, 1) + gap;
-            }
+        let pairs = if kind == PadKind::Nintendo {
+            [(Face::East, Face::West), (Face::South, Face::North)]
         } else {
-            let face = "A, Y = A   B, X = B";
-            f.draw(c, x, *y, face, SEC, 1);
-            x += f.width(face, 1) + gap;
-        }
-        let shoulders = match kind {
-            PadKind::Xbox => "LB RB",
-            PadKind::Nintendo => "L R",
-            _ => "L1 R1",
+            [(Face::South, Face::North), (Face::East, Face::West)]
         };
-        let turbo = format!("{shoulders} = {}", self.t(S::Turbo));
-        if x + f.width(&turbo, 1) > 248 {
-            x = 16;
-            *y += 10;
+        for ((a, b), label) in pairs.into_iter().zip([" = A", " = B"]) {
+            draw_face(c, x, *y, kind, a);
+            draw_face(c, x + 11, *y, kind, b);
+            x += 20;
+            f.draw(c, x, *y, label, SEC, 1);
+            x += f.width(label, 1) + gap;
         }
+        let shoulders = glyph_label(Some(kind), Glyph::Shoulders).unwrap();
+        let turbo = format!("{shoulders} = {}", self.t(S::Turbo));
         f.draw(c, x, *y, &turbo, SEC, 1);
         *y += 10;
     }
@@ -2114,9 +2426,38 @@ impl Ui {
         Self::draw_rows(c, f, &items, self.sel[Screen::Advanced.slot()], 28, 14, h);
     }
 
-    /// `keyboard`: the device used last is a keyboard, so the line under the code names the
-    /// shortcut that copies it.
-    fn draw_lobby(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, keyboard: bool, h: &mut Vec<(Area, Hit)>) {
+    fn draw_pad_test(&self, c: &mut Canvas, f: &mut Font) {
+        if self.pad_lights.is_empty() || !self.toasts.is_empty() {
+            return;
+        }
+        // Only suggest the left trigger: face buttons could start or leave the room.
+        let label = if self.lang == Lang::Ru { "Тест:" } else { "Test:" };
+        let y = 214;
+        let mut x = (256 - f.width(label, 1) - self.pad_lights.len().min(4) as i32 * 50) / 2;
+        f.draw(c, x, y, label, SEC, 1);
+        x += f.width(label, 1) + 4;
+        for p in self.pad_lights.iter().skip(self.pad_offset).take(4) {
+            let family = match p.kind {
+                PadKind::PlayStation => "PS",
+                PadKind::Nintendo => "NS",
+                PadKind::Xbox => "XB",
+                PadKind::SteamDeck => "SD",
+                PadKind::Generic => "",
+            };
+            let active = p.lit_until.is_some_and(|until| until > self.clock);
+            c.fill_rect(x, y - 2, 46, 12, if active { OK } else { PANEL });
+            f.draw(c, x + 1, y, family, if active { BG } else { SEC }, 1);
+            let key_x = x + if family.is_empty() { 11 } else { 19 };
+            f.draw(c, key_x, y, triggers(p.kind)[0], if active { BG } else { WHITE }, 1);
+            if p.lit_until.is_some() {
+                tick(c, x + 37, y, if active { BG } else { OK });
+            }
+            x += 50;
+        }
+    }
+
+    /// The code and the current device's copy shortcut form one tap target.
+    fn draw_lobby(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, h: &mut Vec<(Area, Hit)>) {
         let lobby = ctx.lobby.filter(|l| l.stage != Stage::Connecting);
         let Some(lobby) = lobby else {
             let base = self.t(S::Connecting);
@@ -2125,14 +2466,30 @@ impl Ui {
             f.draw(c, x + f.width(base, 1), 108, self.ticker(), WHITE, 1);
             return;
         };
-        f.draw_centered(c, 4, self.t(S::Room), SEC, 1);
-        match &lobby.code {
-            Some(code) => {
-                f.draw_centered(c, 14, code, WHITE, 2);
-                let keys = keyboard.then_some(COPY_KEYS);
-                f.draw_centered(c, 34, &tell_code_line(self.t(S::TellCode), keys), SEC, 1);
+        if let Some(code) = &lobby.code {
+            if lobby.stage == Stage::Lobby {
+                let area = Area { x: 8, y: 0, w: 240, h: 45 };
+                let hit = Hit::Key(Key::Search);
+                h.push((area, hit));
+                if self.press.is_some_and(|p| p.hit == hit) {
+                    c.fill_rect(area.x, area.y, area.w, area.h, DIS_BAR);
+                }
+                let label = self.t(S::CopyLink);
+                let gw = if kind.is_some() { glyph_width(f, kind, Glyph::West, false) } else { f.width(COPY_KEYS, 1) + 4 };
+                let x = (256 - gw - 6 - f.width(label, 1)) / 2;
+                if kind.is_some() {
+                    draw_glyph(c, f, x, 34, kind, Glyph::West, false);
+                } else {
+                    c.fill_rect(x, 33, gw, 10, DIS_BAR);
+                    f.draw(c, x + 2, 34, COPY_KEYS, WHITE, 1);
+                }
+                f.draw(c, x + gw + 6, 34, label, SEC, 1);
             }
-            None => f.draw_centered(c, 14, "IP", WHITE, 2),
+            f.draw_centered(c, 4, self.t(S::EnterCode), SEC, 1);
+            f.draw_centered(c, 14, code, WHITE, 2);
+        } else {
+            f.draw_centered(c, 4, self.t(S::Room), SEC, 1);
+            f.draw_centered(c, 14, "IP", WHITE, 2);
         }
         let rows = self.room_rows(lobby);
         let selected = rows.get(self.room_sel(&rows)).copied();
@@ -2151,9 +2508,13 @@ impl Ui {
             if rows.contains(&RoomRow::Seat(i)) {
                 h.push((row_area(y, 16), Hit::Row { i: RoomRow::Seat(i).id(), back: None, enabled: true }));
             }
-            if on {
+            if on && i > 0 {
                 tri(c, 23, y, WHITE, false);
+                h.push((Area { x: 8, y: y - 4, w: 24, h: 16 }, Hit::Key(Key::Left)));
+            }
+            if on && i + 1 < lobby.order.len() {
                 tri(c, 228, y, WHITE, true);
+                h.push((Area { x: 224, y: y - 4, w: 24, h: 16 }, Hit::Key(Key::Right)));
             }
             if peer == EMPTY_SEAT {
                 f.draw(c, 32, y, self.t(S::SeatFree), if on { WHITE } else { DIS }, 1);
@@ -2201,20 +2562,32 @@ impl Ui {
                 tick(c, 236, y, if on { WHITE } else { OK });
             }
         }
-        if let Some(rom) = &lobby.rom_name {
-            f.draw_centered(c, 124, &trunc(rom, 30), SEC, 1);
+        if !rows.contains(&RoomRow::Game) {
+            if let Some(rom) = &lobby.rom_name {
+                f.draw_centered(c, 124, &trunc(rom, 30), SEC, 1);
+            }
         }
         if lobby.stage == Stage::Starting {
             f.draw_centered(c, 150, &format!("{}...", self.t(S::Starting)), WHITE, 1);
             return;
         }
-        // Rows 14 px apart: under four rows the reason line still ends above the toast line.
-        let (y0, step) = (138, 14);
+        self.draw_pad_test(c, f);
+        // The host's game row replaces the read-only title. Keep Start and the reason
+        // line in place even with four seats and a resume choice.
+        let (y0, step) = (if lobby.is_host { 124 } else { 138 }, 14);
         let block = self.lobby_block(lobby);
         let options: Vec<RoomRow> = rows.iter().copied().filter(|r| !matches!(r, RoomRow::Seat(_))).collect();
         let items: Vec<Item> = options
             .iter()
             .map(|row| match row {
+                RoomRow::Game => {
+                    let label = if self.lang == Lang::Ru { "Игра и группа" } else { "Game / group" };
+                    let game = lobby.rom_name.as_deref().unwrap_or_default();
+                    match self.groups.name(lobby.company_id) {
+                        Some(name) => Item::value(&trunc(game, 13), trunc(name, 12), false),
+                        None => Item::value(label, trunc(game, 12), false),
+                    }
+                }
                 RoomRow::Resume => self.resume_item(),
                 RoomRow::Saves => Item::value(self.t(S::NetSaves), self.t(saves_label(lobby.saves)).to_string(), true),
                 RoomRow::Players => Item::value(self.t(S::PlayersHere), Self::seats_here(lobby).to_string(), true),
@@ -2257,13 +2630,29 @@ impl Ui {
     }
 
     fn draw_pause(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, h: &mut Vec<(Area, Hit)>) {
-        f.draw_centered(c, 32, self.t(S::Paused), WHITE, 2);
         let netplay = ctx.game.as_ref().is_some_and(|g| g.netplay);
+        let top = if netplay { 12 } else { 32 };
+        f.draw_centered(c, top, self.t(if netplay { S::Menu } else { S::Paused }), WHITE, 2);
         if let Some(g) = &ctx.game {
-            f.draw_centered(c, 56, &trunc(g.rom_name, 30), SEC, 1);
+            f.draw_centered(c, top + 24, &trunc(g.rom_name, 30), SEC, 1);
         }
         if netplay {
-            f.draw_centered(c, 72, self.t(S::NetRunning), WARN, 1);
+            f.draw_centered(c, 50, self.t(S::NetRunning), WARN, 1);
+            if let Some(stats) = ctx.game.as_ref().and_then(|g| g.stats) {
+                let line = match self.lang {
+                    Lang::Ru => format!("10с: пауз {} откатов {} до {}к", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
+                    Lang::En => format!("10s: {} stalls {} rolls max {}f", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
+                };
+                let line = if f.width(&line, 1) > 240 {
+                    match self.lang {
+                        Lang::Ru => format!("Пауз {} откатов {} до {}к", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
+                        Lang::En => format!("{} stalls {} rolls max {}f", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
+                    }
+                } else {
+                    line
+                };
+                f.draw_centered(c, 211, &line, SEC, 1);
+            }
         }
         let list = pause_items(ctx.game.as_ref());
         let items: Vec<Item> = list
@@ -2278,8 +2667,16 @@ impl Ui {
                 _ => Item::new(self.t(*s)),
             })
             .collect();
-        let y0 = if netplay { 96 } else { 84 };
-        Self::draw_rows(c, f, &items, self.sel[Screen::Pause.slot()].min(items.len() - 1), y0, 16, h);
+        let (y0, step) = if netplay { (70, 15) } else { (74, 14) };
+        Self::draw_rows(c, f, &items, self.sel[Screen::Pause.slot()].min(items.len() - 1), y0, step, h);
+        if netplay {
+            // Separate shared game actions, local clips and leaving the game.
+            for (i, pair) in list.windows(2).enumerate() {
+                if pair[1] == S::SaveClip || pair[0] == S::PlayClip {
+                    c.fill_rect(24, y0 + (i as i32 + 1) * step - 4, 208, 1, DIS_BAR);
+                }
+            }
+        }
         // The selected slot's picture, under the Slot row's value at the right end of the
         // Save / Load / Reset rows (their labels are on the left). Drawn after the rows, its
         // frame ending where the selection bar ends, so the bar runs into it.
@@ -2291,15 +2688,29 @@ impl Ui {
         }
         if !netplay {
             // The keys of the device used last, like the hint bar: both sets do not fit a line.
-            let keys = match kind {
-                Some(PadKind::PlayStation) => ["L2", "R2", "Share+Triangle"],
-                Some(PadKind::Nintendo) => ["ZL", "ZR", "-+X"],
-                Some(PadKind::SteamDeck) => ["L2", "R2", "View+Y"],
-                Some(_) => ["LT", "RT", "Back+Y"],
-                None => ["Backspace", "Tab", "F12"],
-            };
-            for (i, (s, k)) in [S::HintRewind, S::HintFastForward, S::HintScreenshot].iter().zip(keys).enumerate() {
+            let keys = kind.map_or(["Backspace", "Tab"], triggers);
+            for (i, (s, k)) in [S::HintRewind, S::HintFastForward].iter().zip(keys).enumerate() {
                 f.draw_centered(c, 184 + i as i32 * 12, &self.t(*s).replace("{keys}", k), SEC, 1);
+            }
+            if let Some(kind) = kind {
+                let key = match kind {
+                    PadKind::PlayStation => "Share",
+                    PadKind::Nintendo => "-",
+                    PadKind::Xbox | PadKind::SteamDeck => "View",
+                    PadKind::Generic => "Back",
+                };
+                let label = self.t(S::HintScreenshot).replace("{keys}", "");
+                let width = f.width(&label, 1);
+                let cap = f.width(key, 1) + 4;
+                let x = (256 - width - cap - 21) / 2;
+                f.draw(c, x, 208, &label, SEC, 1);
+                let x = x + width;
+                c.fill_rect(x, 207, cap, 10, DIS_BAR);
+                f.draw(c, x + 2, 208, key, WHITE, 1);
+                f.draw(c, x + cap + 2, 208, "+", SEC, 1);
+                draw_face(c, x + cap + 12, 208, kind, Face::North);
+            } else {
+                f.draw_centered(c, 208, &self.t(S::HintScreenshot).replace("{keys}", "F12"), SEC, 1);
             }
         }
     }
@@ -2320,6 +2731,17 @@ impl Ui {
                     let col = if stats.last_rollback > 0 { WARN } else { OK };
                     c.fill_rect(x - 8, y + 2, 3, 3, col);
                 }
+            }
+            if let Some(ms) = stats.input_to_present_ms {
+                let line = match self.lang {
+                    Lang::Ru => format!("Ввод-кадр ~{ms} мс"),
+                    Lang::En => format!("Input-frame ~{ms} ms"),
+                };
+                let w = f.width(&line, 1);
+                let x = 250 - w;
+                let y = 4 + stats.peers.len() as i32 * 10;
+                c.fill_rect(x - 2, y - 1, w + 4, 10, SHADE);
+                f.draw(c, x, y, &line, WHITE, 1);
             }
         }
         // Waiting for a peer: big and centred near the top so nobody thinks the game froze.
@@ -2483,14 +2905,31 @@ impl Ui {
     /// button for the game's menu, West with a magnifier (search), the shoulders filter. No
     /// Back: it fits every pad.
     fn library_hints(purpose: Purpose) -> [(Glyph, Option<S>); 4] {
-        let confirm = if matches!(purpose, Purpose::Solo) { S::HintPlay } else { S::HintHost };
+        let confirm = match purpose {
+            Purpose::Solo => S::HintPlay,
+            Purpose::Change => S::Change,
+            Purpose::Host | Purpose::Direct => S::HintHost,
+        };
         [(Glyph::Confirm, Some(confirm)), (Glyph::Options, Some(S::Menu)), (Glyph::West, None), (Glyph::Shoulders, Some(S::Filter))]
     }
 
     fn draw_hints(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, top: Option<Screen>, h: &mut Vec<(Area, Hit)>) {
         let library = self.modal.is_none() && self.menu.is_none() && matches!(top, Some(Screen::Picker(_)));
         let entries: Vec<(Glyph, Option<S>)> = if let Some(Screen::Picker(purpose)) = top.filter(|_| library) {
-            Self::library_hints(purpose).to_vec()
+            if self.cards.rescan_selected() {
+                if ctx.scanning {
+                    vec![(Glyph::Back, Some(S::Back))]
+                } else {
+                    vec![(Glyph::Confirm, Some(S::Rescan)), (Glyph::Back, Some(S::Back))]
+                }
+            } else if let Some(i) = self.cards.selected() {
+                let hints = Self::library_hints(purpose);
+                // Unsupported games still have a file menu, but no launch action.
+                hints[usize::from(!ctx.library[i].supported)..].to_vec()
+            } else {
+                let back = if self.cards.search().is_empty() { S::Back } else { S::ClearSearch };
+                vec![(Glyph::Back, Some(back)), (Glyph::West, None), (Glyph::Shoulders, Some(S::Filter))]
+            }
         } else {
             let plain: Vec<(Glyph, S)> = if self.modal.is_some() {
                 vec![(Glyph::Confirm, S::Ok)]
@@ -2501,7 +2940,9 @@ impl Ui {
                     None => return,
                     Some(Screen::Main) => vec![(Glyph::Confirm, S::Select)],
                     Some(Screen::Picker(_)) => unreachable!("the library's hints and its menu's are chosen above"),
-                    Some(Screen::Code) => vec![(Glyph::Confirm, S::Join), (Glyph::Back, S::Back)],
+                    Some(Screen::Code) => vec![(Glyph::Confirm, if self.watch_selected() { S::Watch } else { S::Join }), (Glyph::Back, S::Back)],
+                    Some(Screen::Watch(WatchState::Available)) => vec![(Glyph::Confirm, S::TakeSeat), (Glyph::Back, S::Leave)],
+                    Some(Screen::Watch(_)) => vec![(Glyph::Back, S::Leave)],
                     Some(Screen::Field(_)) => vec![(Glyph::Confirm, S::Ok), (Glyph::Back, S::Back)],
                     Some(Screen::Settings) if self.sel[Screen::Settings.slot()] == 9 => {
                         vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)]
@@ -2522,6 +2963,7 @@ impl Ui {
                             if let Some(row) = rows.get(self.room_sel(&rows)) {
                                 v.insert(0, match row {
                                     RoomRow::Seat(_) => (Glyph::LeftRight, S::HintSeat),
+                                    RoomRow::Game => (Glyph::Confirm, S::Select),
                                     RoomRow::Start => (Glyph::Confirm, S::Start),
                                     _ => (Glyph::LeftRight, S::Change),
                                 });
@@ -2530,7 +2972,12 @@ impl Ui {
                         v
                     }
                     Some(Screen::Pause) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Resume)],
-                    Some(Screen::ByIp) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
+                    Some(Screen::RoomGame) if self.sel[Screen::RoomGame.slot()] == 1
+                        && ctx.lobby.is_some_and(|l| self.room_game_rows(l) == 3) =>
+                    {
+                        vec![(Glyph::LeftRight, S::Change), (Glyph::Back, S::Back)]
+                    }
+                    Some(Screen::ByIp | Screen::RoomGame) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
                 }
             };
             plain.into_iter().map(|(g, s)| (g, Some(s))).collect()
@@ -2538,7 +2985,13 @@ impl Ui {
         let y = 231;
         // The library's entries sit closer, and keyboard keys show as pictograms there, so all
         // four fit with every pad and the keyboard.
-        let (gap, space, right) = if library { (4, 2, 252) } else { (12, 4, 250) };
+        let (gap, space, right) = if library {
+            (4, 2, 252)
+        } else if matches!(top, Some(Screen::Watch(_))) {
+            (8, 4, 192)
+        } else {
+            (12, 4, 250)
+        };
         let mut x = 8;
         for (glyph, s) in entries {
             let label = s.map(|s| self.t(s));
@@ -2749,35 +3202,47 @@ fn draw_glyph(c: &mut Canvas, f: &mut Font, x: i32, y: i32, kind: Option<PadKind
             tri(c, x, y, SEC, false);
             tri(c, x + 7, y, SEC, true);
         }
-        (Some(PadKind::PlayStation), _) => {
-            let (shape, col) = match glyph {
-                Glyph::Confirm => (&PS_CROSS, PS_BLUE),
-                Glyph::Back => (&PS_CIRCLE, PS_RED),
-                _ => (&PS_SQUARE, PS_PINK),
-            };
-            bitmap(c, x, y, shape, 8, col);
-        }
-        (kind, _) => {
-            // By position: south confirms, east goes back, west is the search. Nintendo
-            // prints B A Y there, everyone else A B X.
-            let nintendo = kind == Some(PadKind::Nintendo);
-            let (letter, col) = match (glyph, nintendo) {
-                (Glyph::Confirm, false) | (Glyph::Back, true) => (&LETTER_A, OK),
-                (Glyph::Confirm, true) | (Glyph::Back, false) => (&LETTER_B, ERR),
-                (Glyph::West, true) => (&LETTER_Y, WARN),
-                _ => (&LETTER_X, PS_BLUE),
-            };
-            for dy in 0..9 {
-                for dx in 0..9 {
-                    let (px, py) = (dx * 2 - 8, dy * 2 - 8);
-                    if px * px + py * py <= 81 {
-                        c.fill_rect(x + dx, y - 1 + dy, 1, 1, col);
-                    }
-                }
+        (Some(kind), Glyph::Confirm) => draw_face(c, x, y, kind, Face::South),
+        (Some(kind), Glyph::Back) => draw_face(c, x, y, kind, Face::East),
+        (Some(kind), Glyph::West) => draw_face(c, x, y, kind, Face::West),
+        _ => unreachable!("keyboard and shoulder labels handled above"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Face {
+    South,
+    East,
+    North,
+    West,
+}
+
+fn draw_face(c: &mut Canvas, x: i32, y: i32, kind: PadKind, face: Face) {
+    if kind == PadKind::PlayStation {
+        let (shape, col) = match face {
+            Face::South => (&PS_CROSS, PS_BLUE),
+            Face::East => (&PS_CIRCLE, PS_RED),
+            Face::North => (&PS_TRIANGLE, PS_GREEN),
+            Face::West => (&PS_SQUARE, PS_PINK),
+        };
+        bitmap(c, x, y, shape, 8, col);
+        return;
+    }
+    let (letter, col) = match (face, kind == PadKind::Nintendo) {
+        (Face::South, false) | (Face::East, true) => (&LETTER_A, OK),
+        (Face::South, true) | (Face::East, false) => (&LETTER_B, ERR),
+        (Face::West, true) | (Face::North, false) => (&LETTER_Y, WARN),
+        (Face::West, false) | (Face::North, true) => (&LETTER_X, PS_BLUE),
+    };
+    for dy in 0..9 {
+        for dx in 0..9 {
+            let (px, py) = (dx * 2 - 8, dy * 2 - 8);
+            if px * px + py * py <= 81 {
+                c.fill_rect(x + dx, y - 1 + dy, 1, 1, col);
             }
-            bitmap(c, x + 3, y + 1, letter, 3, BG);
         }
     }
+    bitmap(c, x + 3, y + 1, letter, 3, BG);
 }
 
 /// Cuts `s` to its last `cols` characters, starting with ".." when cut (a path's end says
@@ -2906,6 +3371,26 @@ mod tests {
         let mut ui = library(Purpose::Host);
         let mut c = ctx(&mut cfg, &[], None);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::Rescan));
+        c.scanning = true;
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None);
+    }
+
+    #[test]
+    fn ui_library_header_clears_search_then_returns_home() {
+        let mut cfg = Config::default();
+        let lib = games(1);
+        let mut c = ctx(&mut cfg, &lib, None);
+        let mut ui = library(Purpose::Solo);
+        ui.cards.set_search("absent");
+        let mut canvas = Canvas::new();
+        let mut font = Font::new();
+        ui.draw(&mut canvas, &mut font, &c, &InputFrame::default());
+        assert_eq!(ui.update(&tap(8, 6), &mut c, DT), None);
+        assert!(ui.cards.search().is_empty());
+        assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Solo)));
+        ui.draw(&mut canvas, &mut font, &c, &InputFrame::default());
+        assert_eq!(ui.update(&tap(8, 6), &mut c, DT), None);
+        assert_eq!(ui.stack, vec![Screen::Main]);
     }
 
     #[test]
@@ -2978,7 +3463,13 @@ mod tests {
             })
             .collect();
         let order = (0..n).map(|i| PeerId(i as u8)).collect();
-        LobbyStatus { stage: Stage::Lobby, code: Some("K7QPA".into()), me: Some(PeerId(0)), is_host: host, players, rom_name: Some("Super Mario Bros. 3 (USA)".into()), can_start, error: None, resume: None, order, saves: ebobo_net::SavePolicy::Everyone, regrouped: false }
+        LobbyStatus {
+            stage: Stage::Lobby, code: Some("K7QPA".into()), me: Some(PeerId(0)), is_host: host,
+            host_id: if host { PeerId(0) } else { PeerId(1) },
+            players, rom_name: Some("Super Mario Bros. 3 (USA)".into()), can_start, error: None,
+            resume: None, order, saves: ebobo_net::SavePolicy::Everyone, regrouped: false,
+            host_game: None, company_id: 0,
+        }
     }
 
     #[test]
@@ -3130,6 +3621,149 @@ mod tests {
     }
 
     #[test]
+    fn ui_invite_paste_requires_confirmation_and_keeps_server_only_for_that_code() {
+        let mut cfg = Config::default();
+        let saved = cfg.server.clone();
+        let mut ui = Ui::new(Lang::Ru);
+        ui.show_main();
+        ui.open_code();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut paste = InputFrame::default();
+        paste.paste = Some(" ebobo://join/abcde?server=https%3A%2F%2Ffriends.example\r\n".into());
+        assert_eq!(ui.update(&paste, &mut c, DT), None);
+        assert_eq!(ui.code_string(), "ABCDE");
+        let confirm = nav(|n| n.confirm = true);
+        let expected = Some(UiAction::JoinRoom(invite::Invite {
+            code: "ABCDE".into(),
+            server: Some("https://friends.example".into()),
+        }));
+        assert_eq!(ui.update(&confirm, &mut c, DT), expected);
+        assert_eq!(c.config.server, saved);
+
+        ui.show_main();
+        ui.open_code();
+        paste.nav.confirm = true;
+        for invalid in ["ebobo://join/FGHJK?server=file:///x", "FGH", "FGHJKL"] {
+            paste.paste = Some(invalid.into());
+            assert_eq!(ui.update(&paste, &mut c, DT), None);
+        }
+        assert_eq!(ui.update(&confirm, &mut c, DT), expected);
+
+        ui.show_main();
+        ui.open_code();
+        let mut typed = InputFrame::default();
+        typed.text = "F".into();
+        ui.update(&typed, &mut c, DT);
+        assert_eq!(ui.update(&confirm, &mut c, DT), Some(UiAction::JoinRoom(invite::Invite {
+            code: "ABCDF".into(),
+            server: None,
+        })));
+    }
+
+    #[test]
+    fn ui_watch_role_survives_paste_tap_and_pad_keyboard() {
+        let mut cfg = Config::default();
+        let mut ui = Ui::new(Lang::Ru);
+        let mut c = ctx(&mut cfg, &[], None);
+        let invite = invite::Invite { code: "ABCDE".into(), server: Some("https://friends.example".into()) };
+        let paste = InputFrame { paste: Some("ebobo://join/ABCDE?server=https%3A%2F%2Ffriends.example".into()), ..InputFrame::default() };
+        ui.show_main();
+        ui.open_code();
+        ui.osk = None;
+        ui.update(&paste, &mut c, DT);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(190, 30), &mut c, DT), None);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(100, 145), &mut c, DT), Some(UiAction::WatchRoom(invite.clone())));
+
+        ui.show_main();
+        ui.osk_wanted = true;
+        ui.open_code();
+        ui.update(&pad(|n| n.next_tab = true), &mut c, DT);
+        let mut start = pad(|_| {});
+        start.pad.start = true;
+        assert_eq!(ui.update(&start, &mut c, DT), Some(UiAction::WatchRoom(invite.clone())));
+        // A new attempt defaults to playing, even with a pre-filled invite.
+        ui.show_main();
+        ui.open_code();
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom(invite)));
+    }
+
+    #[test]
+    fn ui_watch_preserves_video_while_lobby_still_connects() {
+        let mut cfg = Config::default();
+        let mut room = lobby(1, false, false);
+        room.stage = Stage::Connecting;
+        room.rom_name = None;
+        let c = ctx(&mut cfg, &[], Some(&room));
+        let mut font = Font::new();
+        for lang in [Lang::Ru, Lang::En] {
+            let mut ui = Ui::new(lang);
+            ui.show_watch(WatchState::Available);
+            let mut canvas = Canvas::new();
+            canvas.clear(PS_BLUE);
+            ui.draw(&mut canvas, &mut font, &c, &InputFrame::default());
+            assert!(canvas.px[..256 * 224 * 4].chunks_exact(4).all(|p| p == PS_BLUE));
+            let right = 248 - font.width(lang.tr(S::Watching), 1);
+            let back = ui.regions.iter().find(|(_, hit)| *hit == Hit::Key(Key::Back)).unwrap().0;
+            assert!(back.x + back.w <= right, "{lang:?}: leave overlaps viewer status");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_watch_snapshots() {
+        let mut cfg = Config::default();
+        let mut font = Font::new();
+        let mut c = ctx(&mut cfg, &[], None);
+        for (lang, code) in [(Lang::Ru, "ru"), (Lang::En, "en")] {
+            let mut ui = Ui::new(lang);
+            ui.show_main();
+            ui.open_code();
+            ui.update(&InputFrame { text: "K7QPA".into(), ..InputFrame::default() }, &mut c, DT);
+            ui.update(&nav(|n| n.next_tab = true), &mut c, DT);
+            let mut canvas = Canvas::new();
+            ui.draw(&mut canvas, &mut font, &c, &InputFrame::default());
+            write_png(&format!("/tmp/ebobo-watch-code-{code}.png"), &canvas.px, 256, 240);
+            for (name, state, kind) in [
+                ("full", WatchState::Full, Some(PadKind::Nintendo)),
+                ("free", WatchState::Available, None),
+                ("request", WatchState::Requesting, Some(PadKind::PlayStation)),
+            ] {
+                ui.show_watch(state);
+                canvas.clear(PS_BLUE);
+                ui.draw(&mut canvas, &mut font, &c, &InputFrame { hint_kind: kind, ..InputFrame::default() });
+                write_png(&format!("/tmp/ebobo-watch-{name}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
+    #[test]
+    fn ui_watch_gates_seat_requests_and_keeps_back_available() {
+        let mut cfg = Config::default();
+        let mut ui = Ui::new(Lang::En);
+        let mut c = ctx(&mut cfg, &[], None);
+        let confirm = nav(|n| n.confirm = true);
+        for state in [WatchState::Lobby, WatchState::Waiting, WatchState::Full, WatchState::Requesting] {
+            ui.show_watch(state);
+            redraw(&mut ui, &c);
+            assert_eq!(ui.update(&confirm, &mut c, DT), None);
+            assert_eq!(ui.update(&pad(|n| n.back = true), &mut c, DT), Some(UiAction::LeaveLobby));
+            assert_eq!(ui.update(&tap(14, 232), &mut c, DT), Some(UiAction::LeaveLobby));
+        }
+        ui.show_watch(WatchState::Available);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&confirm, &mut c, DT), Some(UiAction::RequestSeat));
+        assert_eq!(ui.update(&pad(|n| n.confirm = true), &mut c, DT), Some(UiAction::RequestSeat));
+        assert_eq!(ui.update(&tap(14, 232), &mut c, DT), Some(UiAction::RequestSeat));
+        // A seat disappearing under a pressed pointer must not turn release into Leave.
+        ui.update(&pointer(&[PointerEvent::Down(Some((14, 232)))]), &mut c, DT);
+        ui.show_watch(WatchState::Full);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&pointer(&[PointerEvent::Up(Some((14, 232)))]), &mut c, DT), None);
+    }
+
+    #[test]
     fn ui_join_by_typed_code() {
         let mut cfg = Config::default();
         let mut ui = Ui::new(Lang::Ru);
@@ -3142,7 +3776,7 @@ mod tests {
         let mut typed = InputFrame::default();
         typed.text = "k7q-pa".into();
         ui.update(&typed, &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom("K7QPA".into())));
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom(invite::Invite { code: "K7QPA".into(), server: None })));
     }
 
     #[test]
@@ -3159,6 +3793,9 @@ mod tests {
         }
         assert_eq!(ui.update(&tap(32, 65), &mut c, DT), None);
         assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Solo)));
+        ui.update(&nav(|n| n.options = true), &mut c, DT);
+        assert!(ui.menu.as_ref().unwrap().online.is_none(), "cannot host an unsupported game via its menu");
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
         assert_eq!(ui.update(&tap(80, 65), &mut c, DT), Some(UiAction::PlaySolo(lib[1].clone())));
     }
 
@@ -3195,6 +3832,108 @@ mod tests {
     }
 
     #[test]
+    fn ui_lobby_pad_test_tracks_identical_unseated_controllers_after_hotplug() {
+        let mut ui = Ui::new(Lang::En);
+        ui.show_lobby();
+        let pad = PadInfo { name: "Twin".into(), kind: PadKind::Xbox, slot: None };
+        let draw = |ui: &Ui| {
+            let mut canvas = Canvas::new();
+            ui.draw_pad_test(&mut canvas, &mut Font::new());
+            canvas.px
+        };
+        ui.lobby_pad_test([(7, &pad, false), (9, &pad, false)].into_iter());
+        let idle = draw(&ui);
+        ui.lobby_pad_test([(7, &pad, false), (9, &pad, true)].into_iter());
+        let flash = draw(&ui);
+        assert!(idle != flash);
+        ui.clock += 0.05;
+        ui.lobby_pad_test([(7, &pad, false), (9, &pad, false)].into_iter());
+        assert!(flash == draw(&ui), "a brief press must survive the next poll");
+        ui.clock += 1.0;
+        let checked = draw(&ui);
+        assert!(checked != idle && checked != flash, "after release only the check should remain");
+        ui.lobby_pad_test([(9, &pad, false), (10, &pad, false)].into_iter());
+        let shifted = draw(&ui);
+        assert!(shifted != checked && shifted != idle, "the check follows the surviving twin");
+        ui.lobby_pad_test([(11, &pad, false), (12, &pad, false)].into_iter());
+        assert!(idle == draw(&ui), "replacements must not inherit checks");
+        ui.lobby_pad_test([(11, &pad, true), (12, &pad, true)].into_iter());
+        ui.show_lobby();
+        ui.lobby_pad_test([(11, &pad, false), (12, &pad, false)].into_iter());
+        assert!(idle == draw(&ui), "checks belong to one room only");
+    }
+
+    #[test]
+    fn ui_lobby_pad_test_reveals_extra_controller_and_recovers_on_disconnect() {
+        let mut ui = Ui::new(Lang::Ru);
+        ui.show_lobby();
+        let pad = PadInfo { name: "Pad".into(), kind: PadKind::Nintendo, slot: None };
+        ui.lobby_pad_test((0..6).map(|id| (id, &pad, id == 5)));
+        let visible = |ui: &Ui| ui.pad_lights.iter().skip(ui.pad_offset).take(4).map(|p| p.id).collect::<Vec<_>>();
+        assert!(visible(&ui).contains(&5));
+        ui.lobby_pad_test((0..6).map(|id| (id, &pad, id == 0)));
+        assert!(visible(&ui).contains(&0));
+        ui.lobby_pad_test((0..6).map(|id| (id, &pad, id == 5)));
+        ui.lobby_pad_test([(5, &pad, false)].into_iter());
+        assert_eq!(visible(&ui), [5]);
+    }
+
+    #[test]
+    fn ui_lobby_change_game_keeps_room_on_back_and_does_not_host_again() {
+        let mut cfg = Config::default();
+        let lib = games(2);
+        let mut room = lobby(2, true, true);
+        room.regrouped = true;
+        let mut ctx = ctx(&mut cfg, &lib, Some(&room));
+        let mut ui = Ui::new(Lang::En);
+        ui.show_lobby();
+        let confirm = nav(|n| n.confirm = true);
+        for _ in 0..3 {
+            ui.update(&nav(|n| n.up = true), &mut ctx, DT);
+        }
+        ui.update(&confirm, &mut ctx, DT);
+        ui.update(&confirm, &mut ctx, DT);
+        ui.update(&nav(|n| n.back = true), &mut ctx, DT);
+        assert_eq!(ui.stack, [Screen::Lobby, Screen::RoomGame]);
+        ui.update(&confirm, &mut ctx, DT);
+        assert_eq!(ui.update(&confirm, &mut ctx, DT), Some(UiAction::ChangeGame(lib[0].clone())));
+    }
+
+    #[test]
+    fn ui_lobby_only_default_group_has_no_fake_cycle() {
+        let mut cfg = Config::default();
+        let room = lobby(2, true, true);
+        let mut c = ctx(&mut cfg, &[], Some(&room));
+        let mut ui = Ui::new(Lang::En);
+        ui.show_lobby();
+        ui.push(Screen::RoomGame);
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        ui.update(&nav(|n| n.right = true), &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::RoomGame));
+        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::Field(Field::Company)));
+    }
+
+    #[test]
+    fn ui_lobby_host_transfer_requires_confirmation_and_targets_only_present_players() {
+        let mut cfg = Config::default();
+        let mut room = lobby(3, true, true);
+        room.players[2].rom = RomState::Have;
+        let mut c = ctx(&mut cfg, &[], Some(&room));
+        let mut ui = Ui::new(Lang::En);
+        ui.show_lobby();
+        ui.push(Screen::RoomGame);
+        let confirm = nav(|n| n.confirm = true);
+        let up = nav(|n| n.up = true);
+        ui.update(&up, &mut c, DT);
+        assert_eq!(ui.update(&confirm, &mut c, DT), None);
+        assert_eq!(ui.update(&confirm, &mut c, DT), None, "default answer cancels");
+        ui.update(&confirm, &mut c, DT);
+        ui.update(&up, &mut c, DT);
+        assert_eq!(ui.update(&confirm, &mut c, DT), Some(UiAction::TransferHost(PeerId(1))));
+    }
+
+    #[test]
     fn ui_lobby_start_gated() {
         let mut cfg = Config::default();
         let mut ui = Ui::new(Lang::Ru);
@@ -3215,15 +3954,19 @@ mod tests {
     }
 
     #[test]
-    fn ui_lobby_tell_code_line_fits_with_the_shortcut() {
-        for lang in [Lang::Ru, Lang::En] {
-            let text = lang.tr(S::TellCode);
-            assert_eq!(tell_code_line(text, None), text, "a gamepad sees the line as it was");
-            for keys in ["Cmd+C", "Ctrl+C"] {
-                let line = tell_code_line(text, Some(keys));
-                assert!(line.ends_with(&format!("({keys})")));
-                assert!(line.chars().count() <= 32, "{line:?} fits the 32-column screen");
+    fn ui_lobby_copy_invite_does_not_change_selection() {
+        let mut cfg = Config::default();
+        for host in [true, false] {
+            let room = lobby(2, host, true);
+            let mut c = ctx(&mut cfg, &[], Some(&room));
+            let mut ui = Ui::new(Lang::Ru);
+            ui.show_lobby();
+            redraw(&mut ui, &c);
+            for input in [tap(128, 22), tap(128, 40), pad(|n| n.search = true)] {
+                assert_eq!(ui.update(&input, &mut c, DT), Some(UiAction::CopyInvite));
             }
+            let expected = if host { UiAction::StartLobbyGame } else { UiAction::SetSeats(2) };
+            assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(expected));
         }
     }
 
@@ -3322,7 +4065,7 @@ mod tests {
         let ready = lobby(2, true, true);
         let mut c = ctx(&mut cfg, &[], Some(&ready));
         redraw(&mut ui, &c);
-        assert_eq!(lobby_rows(&ui), 6, "two seats, then resume, saves, players here, Start");
+        assert_eq!(lobby_rows(&ui), 7, "two seats, game, resume, saves, players here, Start");
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::StartLobbyGame), "Start is preselected");
         for _ in 0..3 {
             ui.update(&nav(|n| n.up = true), &mut c, DT);
@@ -3356,7 +4099,7 @@ mod tests {
         let ready = lobby(2, true, true);
         let mut c = ctx(&mut cfg, &[], Some(&ready));
         redraw(&mut ui, &c);
-        assert_eq!(lobby_rows(&ui), 5, "nothing to continue from: two seats, saves, players here, Start");
+        assert_eq!(lobby_rows(&ui), 6, "two seats, game, saves, players here, Start");
         assert_eq!(ui.update(&nav(|n| n.left = true), &mut c, DT), None);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::StartLobbyGame));
 
@@ -3383,8 +4126,8 @@ mod tests {
         let mut room = lobby(3, true, true);
         room.order = vec![PeerId(0), PeerId(0), PeerId(1)];
         let mut c = ctx(&mut cfg, &[], Some(&room));
-        // Start, players here, saves, then up into the last seat.
-        for _ in 0..3 {
+        // Start, players here, saves, game, then up into the last seat.
+        for _ in 0..4 {
             ui.update(&nav(|n| n.up = true), &mut c, DT);
         }
         assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), None, "the last seat cannot go down");
@@ -3396,7 +4139,8 @@ mod tests {
         redraw(&mut ui, &c);
         let seat = ui.regions.iter().find(|(_, h)| matches!(h, Hit::Row { i, .. } if *i == RoomRow::Seat(2).id())).map(|(a, _)| *a).expect("seat row");
         ui.update(&tap(seat.x + 40, seat.y + seat.h / 2), &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.left = true), &mut c, DT), Some(UiAction::MoveSeat(2, true)));
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(24, seat.y + seat.h / 2), &mut c, DT), Some(UiAction::MoveSeat(2, true)));
         // Start stays selected when a guest joins and a seat row appears above it.
         ui.sel[Screen::Lobby.slot()] = RoomRow::Start.id();
         room.order.push(PeerId(2));
@@ -3443,7 +4187,7 @@ mod tests {
         room.order = vec![PeerId(0), EMPTY_SEAT, PeerId(2)];
         let mut c = ctx(&mut cfg, &[], Some(&room));
         redraw(&mut ui, &c);
-        assert_eq!(lobby_rows(&ui), 6, "three seats, saves, players here, Start: no resume row");
+        assert_eq!(lobby_rows(&ui), 7, "three seats, game, saves, players here, Start: no resume row");
         assert!(!ui.regions.iter().any(|(_, h)| matches!(h, Hit::Row { i, .. } if *i == RoomRow::Resume.id())));
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::StartLobbyGame));
     }
@@ -3461,7 +4205,7 @@ mod tests {
         let mut c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(net_game(&names, false)), pads: &[], config: &mut cfg, version: "0.1.0" };
         redraw(&mut ui, &c);
         let rows: Vec<bool> = ui.regions.iter().filter_map(|(_, h)| if let Hit::Row { enabled, .. } = h { Some(*enabled) } else { None }).collect();
-        assert_eq!(rows, [true, true, false, true, true], "Resume, Save, Load (no save yet), Reset, Leave");
+        assert_eq!(rows, [true, true, false, true, true, true, true], "Resume, Save, Load (no save yet), Reset, Clip, Replay, Leave");
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::SaveState));
         ui.update(&nav(|n| n.down = true), &mut c, DT);
@@ -3478,7 +4222,17 @@ mod tests {
         ui.update(&nav(|n| n.up = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::LoadState));
         ui.update(&nav(|n| n.down = true), &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::Reset));
+        assert_party_confirmation(&mut ui, &mut c, UiAction::Reset);
+    }
+
+    fn assert_party_confirmation(ui: &mut Ui, c: &mut UiCtx, action: UiAction) {
+        let confirm = nav(|n| n.confirm = true);
+        assert_eq!(ui.update(&confirm, c, DT), None);
+        assert_eq!(ui.update(&confirm, c, DT), None, "a second press must not interrupt the game");
+        assert!(ui.modal.is_none());
+        assert_eq!(ui.update(&confirm, c, DT), None);
+        ui.update(&nav(|n| n.up = true), c, DT);
+        assert_eq!(ui.update(&confirm, c, DT), Some(action));
     }
 
     #[test]
@@ -3492,7 +4246,7 @@ mod tests {
         let guest = GameView { can_save: false, ..net_game(&names, true) };
         let mut c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(guest), pads: &[], config: &mut cfg, version: "0.1.0" };
         redraw(&mut ui, &c);
-        assert_eq!(rows(&ui), [true, false, false, true, true], "Resume, Save, Load, Reset, Leave");
+        assert_eq!(rows(&ui), [true, false, false, true, true, true, true], "Resume, Save, Load, Reset, Clip, Replay, Leave");
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None, "a guest cannot save");
         ui.update(&nav(|n| n.down = true), &mut c, DT);
@@ -3500,18 +4254,26 @@ mod tests {
         assert!(ui.modal.is_none());
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         ui.update(&nav(|n| n.down = true), &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None, "the row after Reset is Leave, which asks");
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::SaveClip));
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::PlayClip));
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None, "Leave asks");
         assert!(ui.modal.is_some());
 
-        // The host has "Back to the room" between Reset and Leave.
+        // Only the host can bring everyone back to the room or rewind the game.
         let mut ui = Ui::new(Lang::Ru);
         ui.show_pause();
         c.game = Some(GameView { host: true, ..net_game(&names, true) });
         redraw(&mut ui, &c);
-        assert_eq!(rows(&ui).len(), 6);
+        assert_eq!(rows(&ui).len(), 9);
         ui.update(&nav(|n| n.up = true), &mut c, DT);
         ui.update(&nav(|n| n.up = true), &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::BackToRoom));
+        assert_party_confirmation(&mut ui, &mut c, UiAction::BackToRoom);
+        for _ in 0..3 {
+            ui.update(&nav(|n| n.up = true), &mut c, DT);
+        }
+        assert_party_confirmation(&mut ui, &mut c, UiAction::RewindAll);
     }
 
     #[test]
@@ -3524,7 +4286,7 @@ mod tests {
         let mut typed = InputFrame::default();
         typed.text = "K7QPA".into();
         ui.update(&typed, &mut c, DT);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom("K7QPA".into())));
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom(invite::Invite { code: "K7QPA".into(), server: None })));
         // The app reports the failure and returns to the main menu.
         ui.show_main();
         ui.error("room not found");
@@ -3532,7 +4294,7 @@ mod tests {
         ui.open_code();
         assert_eq!(ui.code_string(), "K7QPA");
         assert_eq!(ui.code_cur, CODE_LEN - 1);
-        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom("K7QPA".into())));
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinRoom(invite::Invite { code: "K7QPA".into(), server: None })));
     }
 
     #[test]
@@ -3613,7 +4375,7 @@ mod tests {
         ui.stack = vec![Screen::Settings, Screen::Advanced];
         ui.sel[Screen::Advanced.slot()] = 4;
         let items = ui.advanced_items(&cfg);
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 9);
         let mut c = ctx(&mut cfg, &[], None);
         assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), Some(UiAction::ConfigChanged));
         assert_eq!(c.config.sprite_limit, SpriteLimit::Hardware);
@@ -4338,14 +5100,24 @@ mod tests {
             // New game picked.
             ui.set_resume_options(options.clone(), None);
             write(&mut ui, &mut font, &c, "host2-new", false);
+            ui.push(Screen::RoomGame);
+            ui.sel[Screen::RoomGame.slot()] = 1;
+            write(&mut ui, &mut font, &c, "groups", false);
+            ui.open_field(Field::Company, "По пятницам".into());
+            write(&mut ui, &mut font, &c, "group-name", false);
             // Host, 4 long names, the save picked, Start focused but blocked (reason line).
             let full = four(true, false);
             let mut ui = Ui::new(lang);
             ui.set_resume_options(options.clone(), Some(1));
             ui.show_lobby();
             ui.toast("Геймпад DualSense → игрок 2");
+            let families = [PadKind::PlayStation, PadKind::Nintendo, PadKind::Xbox, PadKind::SteamDeck];
+            let local = families.map(|kind| PadInfo { name: String::new(), kind, slot: None });
+            ui.lobby_pad_test(local.iter().enumerate().map(|(i, pad)| (i as u32, pad, i == 1)));
             let c = UiCtx { library: &[], scanning: false, lobby: Some(&full), game: None, pads: &pads, config: &mut cfg, version: "0.1.0" };
             write(&mut ui, &mut font, &c, "host4", false);
+            ui.toasts.clear();
+            write(&mut ui, &mut font, &c, "host4-pads", false);
             // Guest, 4 long names, the host continues from the last moment.
             let mut guest = four(false, false);
             guest.me = Some(PeerId(1));
@@ -4353,6 +5125,9 @@ mod tests {
             let mut ui = Ui::new(lang);
             ui.show_lobby();
             let c = UiCtx { library: &[], scanning: false, lobby: Some(&guest), game: None, pads: &pads, config: &mut cfg, version: "0.1.0" };
+            ui.lobby_pad_test(local.iter().enumerate().map(|(i, pad)| (i as u32, pad, i == 0)));
+            ui.clock += 1.0;
+            ui.lobby_pad_test(local.iter().enumerate().map(|(i, pad)| (i as u32, pad, i == 3)));
             write(&mut ui, &mut font, &c, "guest4", false);
             // The room's seats and settings: (shot, room, selected row).
             let alone = lobby(1, true, false);
@@ -4398,6 +5173,17 @@ mod tests {
                 }
                 let c = UiCtx { library: &[], scanning: false, lobby: Some(room), game: None, pads: &pads, config: &mut cfg, version: "0.1.0" };
                 write(&mut ui, &mut font, &c, name, false);
+            }
+            let busy = NetStats { stalls_10s: 123, rollbacks_10s: 456, max_depth_10s: 12, ..NetStats::default() };
+            for (name, row) in [("pause-host-rewind", S::RewindAll), ("pause-host-room", S::RoomAll), ("pause-host-exit", S::ExitGame)] {
+                let mut ui = Ui::new(lang);
+                ui.show_pause();
+                ui.sel[Screen::Pause.slot()] = PAUSE_HOST.iter().position(|s| *s == row).unwrap();
+                let game = GameView { host: true, rom_name: "A very long game title (Europe) (Rev 1)", stats: Some(&busy), ..net_game(&names, true) };
+                let mut c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(game), pads: &pads, config: &mut cfg, version: "0.1.0" };
+                write(&mut ui, &mut font, &c, name, true);
+                ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+                write(&mut ui, &mut font, &c, &format!("{name}-confirm"), true);
             }
             // Netplay pause menu on "Load for everyone": enabled, disabled, then its question.
             for (name, can_load) in [("pause-load", true), ("pause-noload", false)] {
@@ -4576,7 +5362,7 @@ mod tests {
         assert_eq!(ui.code_string(), "K7QPA");
         let mut start = pad(|_| {});
         start.pad.start = true;
-        assert_eq!(ui.update(&start, &mut c, DT), Some(UiAction::JoinRoom("K7QPA".into())));
+        assert_eq!(ui.update(&start, &mut c, DT), Some(UiAction::JoinRoom(invite::Invite { code: "K7QPA".into(), server: None })));
     }
 
     #[test]

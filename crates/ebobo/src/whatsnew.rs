@@ -4,7 +4,9 @@ use std::path::Path;
 
 /// What changed in the version this build is, one short line per change: (Russian, English).
 pub const NOTES: &[(&str, &str)] = &[
-    ("Наклон из 0.6.0 убран: на Deck не работал", "Tilt from 0.6.0 is removed: it did not work on the Deck"),
+    ("Проверь геймпад в комнате перед стартом", "Check your controller in the room before starting"),
+    ("Моды IPS и BPS рядом с игрой", "Play IPS and BPS mods alongside the original"),
+    ("Клипы и общая перемотка в меню паузы", "Save clips and rewind together from the pause menu"),
 ];
 
 /// Files only an install that already ran writes: their presence without `seen-version`

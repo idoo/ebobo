@@ -7,7 +7,7 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ebobo_console::System;
 use ebobo_console::md::pad as md_pad;
@@ -127,6 +127,8 @@ pub struct InputFrame {
     pub focus: Option<bool>,
     /// A file dropped onto the window.
     pub dropped_file: Option<PathBuf>,
+    /// URL delivered by the OS as SDL drop text or a dropped filename.
+    pub dropped_url: Option<String>,
     /// Connected gamepads.
     pub gamepads: usize,
     /// Gamepads that hold a seat.
@@ -145,6 +147,15 @@ pub struct InputFrame {
 }
 
 impl InputFrame {
+    fn receive_drop(&mut self, value: String, file: bool) {
+        let url = value.trim();
+        if url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ebobo")) {
+            self.dropped_url = Some(if url.len() == value.len() { value } else { url.to_owned() });
+        } else if file {
+            self.dropped_file = Some(PathBuf::from(value));
+        }
+    }
+
     /// Pad bits for solo play: the held bits plus the turbo bits while the local phase is on.
     pub fn solo_pads(&self) -> [u16; 4] {
         let mut pads = self.pads;
@@ -280,7 +291,8 @@ fn pad_hotkeys(b: &PadButtons) -> (bool, bool, bool) {
 /// The game does not see the buttons of the Back+North screenshot combo while both are held.
 fn mask_shot_combo(b: &PadButtons) -> PadButtons {
     if b.back && b.north {
-        PadButtons { back: false, north: false, ..*b }
+        // Back+Start remains a menu hold even when North is down too.
+        PadButtons { back: false, north: false, start: false, ..*b }
     } else {
         *b
     }
@@ -533,7 +545,7 @@ fn mask_menu_combo(system: System, bits: u16) -> u16 {
 }
 
 /// Player seats. A pad takes a seat with `sit` (its first game button): the free seat it held
-/// before (same key = GUID + name), else the lowest free one. A pad that drops out keeps its
+/// before (same controller key), else the lowest free one. A pad that drops out keeps its
 /// key on the seat, so `rejoin` gives the seat back when it reconnects.
 #[derive(Default)]
 struct Seats {
@@ -549,6 +561,11 @@ impl Seats {
     /// The free seat this key held last, if any.
     fn rejoin(&mut self, id: u32, key: &str) -> Option<usize> {
         let seat = self.free_with_key(key)?;
+        // Two indistinguishable unplugged pads: let their first presses decide, not SDL's
+        // enumeration order. An identical pad still playing keeps its own seat.
+        if (seat + 1..4).any(|s| self.owner[s].is_none() && self.last_key[s].as_deref() == Some(key)) {
+            return None;
+        }
         self.owner[seat] = Some(id);
         Some(seat)
     }
@@ -726,19 +743,83 @@ fn steam_identity(slots: &[(u32, SteamSlot)], slot: u32) -> Option<(String, PadK
 /// Name and kind shown for a pad: those of the real controller behind a Steam virtual gamepad
 /// when Steam lists it (`steam`), else SDL's name and `kind_from`.
 fn pad_identity(
-    name: &str,
+    name: impl Into<String>,
     ty: Option<PadKind>,
     on_deck: bool,
     steam: Option<(String, PadKind)>,
 ) -> (String, PadKind) {
+    let name = name.into();
     match steam {
-        Some(real) if is_steam_virtual(name) => real,
-        _ => (name.to_owned(), kind_from(name, ty, on_deck)),
+        Some(real) if is_steam_virtual(&name) => real,
+        _ => {
+            let kind = kind_from(&name, ty, on_deck);
+            (name, kind)
+        }
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // SDL glue.
+
+// A udev node or Steam mapping can appear *after* SDL's add/focus event. Re-enumerate
+// rather than saving a device index, which becomes invalid when another pad goes away.
+// The final pass also covers Steam's second pin (4 s).
+const RESCAN_MS: [u64; 6] = [0, 100, 350, 1000, 2200, 5200];
+
+#[derive(Default)]
+struct Rescan {
+    elapsed: Duration,
+    next: usize,
+}
+
+impl Rescan {
+    fn due(&mut self, dt: Duration) -> bool {
+        let Some(&ms) = RESCAN_MS.get(self.next) else { return false };
+        self.elapsed = self.elapsed.saturating_add(dt);
+        if self.elapsed < Duration::from_millis(ms) {
+            return false;
+        }
+        // Never replay missed passes in a burst after a stall.
+        self.next = RESCAN_MS.partition_point(|&ms| Duration::from_millis(ms) <= self.elapsed);
+        true
+    }
+}
+
+fn serial_key(vid: u16, serial: &str) -> Option<String> {
+    let serial = serial.trim();
+    if serial.is_empty() || serial.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    // Sony reports the same address in several formats over USB and Bluetooth.
+    let mut value = serial.to_ascii_lowercase();
+    value.retain(|c| !matches!(c, ':' | '-'));
+    if value.bytes().all(|b| b == b'0') || value == "ffffffffffff" {
+        return None;
+    }
+    Some(format!("serial:{vid:04x}:{value}"))
+}
+
+fn controller_key(ctrl: &GameController, vid: u16, steam: Option<u32>, joy: &JoystickSubsystem, index: u32, name: &str) -> String {
+    // Steam presents identical Xbox devices, including their serial numbers. Only its
+    // kernel slot identifies the virtual port; event node numbers are not persistent.
+    if let Some(slot) = steam {
+        return format!("steam:{slot}");
+    }
+    let raw = unsafe { sdl2::sys::SDL_GameControllerFromInstanceID(ctrl.instance_id() as i32) };
+    if !raw.is_null() {
+        let serial = unsafe { sdl2::sys::SDL_GameControllerGetSerial(raw) };
+        if !serial.is_null() {
+            // SDL owns the string for the lifetime of the open controller.
+            if let Ok(value) = unsafe { std::ffi::CStr::from_ptr(serial) }.to_str() {
+                if let Some(key) = serial_key(vid, value) {
+                    return key;
+                }
+            }
+        }
+    }
+    let guid = joy.device_guid(index).map(|g| g.string()).unwrap_or_default();
+    format!("model:{guid}|{name}")
+}
 
 struct Pad {
     ctrl: GameController,
@@ -746,7 +827,11 @@ struct Pad {
     hold: Hold,
     /// Screenshot combo held at the previous poll (edge detection).
     shot: bool,
-    /// GUID + name: tells a reconnecting pad from a new one.
+    /// Live lobby activity, including presses released between samples.
+    active: bool,
+    /// A button-down in this event batch, even if released before sampling.
+    pressed: bool,
+    /// Reconnect key, independent of the displayed label.
     key: String,
     /// Steam's slot number when this is a Steam virtual gamepad.
     steam_slot: Option<u32>,
@@ -821,6 +906,11 @@ fn show_seat(ctrl: &mut GameController, slot: Option<usize>) {
     let raw = unsafe { sdl2::sys::SDL_GameControllerFromInstanceID(ctrl.instance_id() as i32) };
     if !raw.is_null() {
         unsafe { sdl2::sys::SDL_GameControllerSetPlayerIndex(raw, slot.map_or(-1, |s| s as i32)) };
+        if slot.is_some() && ctrl.has_rumble() {
+            if let Err(err) = ctrl.set_rumble(12000, 7000, 65) {
+                eprintln!("ebobo: gamepad {} rumble: {err}", ctrl.instance_id());
+            }
+        }
     }
 }
 
@@ -836,9 +926,9 @@ fn show_seat(ctrl: &mut GameController, slot: Option<usize>) {
 /// In Steam's Game Mode every controller arrives as a "Steam Virtual Gamepad". When Steam
 /// names the real controllers in the file of the `SteamVirtualGamepadInfo` environment
 /// variable, a virtual pad shows the name and kind of the controller in its slot. The file is
-/// re-read when a pad connects and, at most once a second, when its modification time
-/// changed; open pads then change name and kind in place and keep their seats. Without the
-/// variable the file system is never touched and virtual pads keep SDL's name.
+/// re-read during discovery and on modification (checked once a second); open pads then
+/// change name and kind in place and keep their seats. Without the variable virtual pads
+/// keep SDL's name.
 /// Every connect prints one `ebobo: gamepad ...` line to stdout.
 pub struct Input {
     gc: GameControllerSubsystem,
@@ -847,6 +937,9 @@ pub struct Input {
     text_input: sdl2::keyboard::TextInputUtil,
     text_on: bool,
     pads: Vec<Pad>,
+    rescan: Rescan,
+    // Linux monotonic time excludes suspend. Wall time detects wake even in Game Mode.
+    last_poll: SystemTime,
     seats: Seats,
     /// Pads may take seats (a game runs, menu hidden).
     seating: bool,
@@ -878,7 +971,8 @@ impl Input {
         for (k, v) in [
             ("SDL_JOYSTICK_HIDAPI_PS4", "1"),
             ("SDL_JOYSTICK_HIDAPI_PS5", "1"),
-            ("SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", "0"),
+            ("SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", "1"),
+            ("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE", "1"),
             ("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1"),
             ("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0"),
             ("SDL_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK", "1"),
@@ -905,6 +999,8 @@ impl Input {
             text_input,
             text_on: false,
             pads: Vec::new(),
+            rescan: Rescan::default(),
+            last_poll: SystemTime::now(),
             seats: Seats::default(),
             seating: false,
             keyboard_sits: false,
@@ -921,40 +1017,92 @@ impl Input {
             steam_checked: Duration::ZERO,
             system: System::Nes,
         };
-        let n = input.joy.num_joysticks().unwrap_or(0);
-        for i in 0..n {
-            input.open(i);
-        }
+        input.scan(Duration::ZERO, None);
         // Start-up pads are not hot-plug news.
         input.events.clear();
         input.hint = input.pads.first().map(|p| (p.id(), p.info.kind));
         Ok(input)
     }
 
-    fn open(&mut self, index: u32) {
+    fn scan(&mut self, dt: Duration, reason: Option<&str>) {
+        if let Some(reason) = reason {
+            eprintln!("ebobo: gamepad rescan: {reason}");
+            self.rescan = Rescan::default();
+        }
+        if !self.rescan.due(if reason.is_some() { Duration::ZERO } else { dt }) {
+            return;
+        }
+        while let Some(p) = self.pads.iter().find(|p| !p.ctrl.attached()) {
+            self.close(p.id());
+        }
+        let count = match self.joy.num_joysticks() {
+            Ok(count) => count,
+            Err(err) => {
+                eprintln!("ebobo: gamepad enumerate +{:?}: {err}", self.rescan.elapsed);
+                return;
+            }
+        };
+        let slots = self.read_steam_slots();
+        for index in 0..count {
+            let id = unsafe { sdl2::sys::SDL_JoystickGetDeviceInstanceID(index as i32) };
+            if id < 0 {
+                eprintln!("ebobo: gamepad index={index}: {}", sdl2::get_error());
+                continue;
+            }
+            if let Some(p) = self.pads.iter_mut().find(|p| p.id() == id as u32) {
+                if p.steam_slot.is_none() && is_steam_virtual(&p.info.name) {
+                    if let Some(slot) = kernel_device_name(index).and_then(|n| steam_slot_from_joystick_name(&n)) {
+                        p.steam_slot = Some(slot);
+                        p.key = format!("steam:{slot}");
+                        if let Some(seat) = p.info.slot {
+                            self.seats.last_key[seat] = Some(p.key.clone());
+                        } else {
+                            p.info.slot = self.seats.rejoin(p.id(), &p.key);
+                            if p.info.slot.is_some() {
+                                show_seat(&mut p.ctrl, p.info.slot);
+                                self.events.push(PadEvent::Seated(p.info.clone()));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            self.open(index, &slots);
+        }
+        self.refresh_steam_pads(&slots);
+    }
+
+    fn open(&mut self, index: u32, slots: &[(u32, SteamSlot)]) {
         if !self.gc.is_game_controller(index) {
             return;
         }
-        let Ok(ctrl) = self.gc.open(index) else { return };
+        let started = Instant::now();
+        let ctrl = match self.gc.open(index) {
+            Ok(ctrl) => ctrl,
+            Err(err) => {
+                eprintln!("ebobo: gamepad open index={index} +{:?} took {:?}: {err}", self.rescan.elapsed, started.elapsed());
+                return;
+            }
+        };
         let id = ctrl.instance_id();
         if self.pads.iter().any(|p| p.id() == id) {
             return;
         }
         let name = ctrl.name();
-        let guid = self
-            .joy
-            .device_guid(index)
-            .map(|g| g.string())
-            .unwrap_or_default();
-        let key = format!("{guid}|{name}");
-        let slot = self.seats.rejoin(id, &key);
-        let (name, kind) =
-            pad_identity(&name, sdl_kind(&ctrl), crate::config::is_steam_deck(), None);
-        let steam_slot = (is_steam_virtual(&name))
+        let (vid, pid) = sdl_ids(&ctrl);
+        let name = if (vid, pid) == (0x28de, 0x11ff) && !is_steam_virtual(&name) {
+            "Steam Virtual Gamepad".to_owned()
+        } else {
+            name
+        };
+        let steam_slot = is_steam_virtual(&name)
             .then(|| kernel_device_name(index))
             .flatten()
             .and_then(|n| steam_slot_from_joystick_name(&n));
-        let (vid, pid) = sdl_ids(&ctrl);
+        let key = controller_key(&ctrl, vid, steam_slot, &self.joy, index, &name);
+        let real = steam_slot.and_then(|slot| steam_identity(slots, slot));
+        let (name, kind) = pad_identity(name, sdl_kind(&ctrl), crate::config::is_steam_deck(), real);
+        let slot = self.seats.rejoin(id, &key);
         let mut ctrl = ctrl;
         show_seat(&mut ctrl, slot);
         self.pads.push(Pad {
@@ -964,34 +1112,46 @@ impl Input {
             steam_slot,
             hold: Hold::default(),
             shot: false,
+            active: false,
+            pressed: false,
         });
-        // A new controller also moves the others between Steam's slots.
-        self.refresh_steam_pads();
         let info = self.pads[self.pads.len() - 1].info.clone();
         let slot_text = steam_slot.map_or("-".to_owned(), |n| n.to_string());
         let mut out = std::io::stdout().lock();
         let _ = writeln!(
             out,
-            "ebobo: gamepad \"{}\" kind={:?} steam_slot={slot_text} vid={vid:04x} pid={pid:04x}",
-            info.name, info.kind
+            "ebobo: gamepad \"{}\" kind={:?} steam_slot={slot_text} vid={vid:04x} pid={pid:04x} id={id} +{:?} took {:?}",
+            info.name, info.kind, self.rescan.elapsed, started.elapsed()
         );
         let _ = out.flush();
         self.events.push(PadEvent::Connected(info));
     }
 
-    /// Re-reads Steam's virtual gamepad info and gives every open virtual pad the name and
-    /// kind of the real controller in its slot. A pad whose slot is not listed stays as it is.
-    fn refresh_steam_pads(&mut self) {
-        let Some(path) = &self.steam_info else { return };
+    fn read_steam_slots(&mut self) -> Vec<(u32, SteamSlot)> {
+        let Some(path) = &self.steam_info else { return Vec::new() };
         self.steam_checked = Duration::ZERO;
-        self.steam_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let Ok(text) = std::fs::read_to_string(path) else { return };
-        let slots = parse_steam_info(&text);
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            self.steam_mtime = None;
+            return Vec::new();
+        };
+        self.steam_mtime = modified;
+        parse_steam_info(&text)
+    }
+
+    /// Keep a known label while Steam rewrites the file with a slot temporarily missing.
+    fn refresh_steam_pads(&mut self, slots: &[(u32, SteamSlot)]) {
         for p in &mut self.pads {
-            let Some((name, kind)) = p.steam_slot.and_then(|n| steam_identity(&slots, n)) else {
+            let Some(slot) = p.steam_slot else { continue };
+            let Some((_, real)) = slots.iter().find(|(n, s)| *n == slot && !s.name.is_empty()) else {
                 continue;
             };
-            p.info.name = name;
+            let kind = steam_slot_kind(&real.ty, real.vid);
+            if p.info.name == real.name && p.info.kind == kind {
+                continue;
+            }
+            eprintln!("ebobo: gamepad {} Steam label {:?} kind={kind:?}", p.id(), real.name);
+            p.info.name.clone_from(&real.name);
             p.info.kind = kind;
             if let Some((shown, hint_kind)) = &mut self.hint {
                 if *shown == p.ctrl.instance_id() {
@@ -1011,13 +1171,15 @@ impl Input {
         self.steam_checked = Duration::ZERO;
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         if mtime != self.steam_mtime {
-            self.refresh_steam_pads();
+            let slots = self.read_steam_slots();
+            self.refresh_steam_pads(&slots);
         }
     }
 
     fn close(&mut self, id: u32) {
         if let Some(i) = self.pads.iter().position(|p| p.id() == id) {
             let pad = self.pads.remove(i);
+            eprintln!("ebobo: gamepad {id} disconnected seat={:?}", pad.info.slot);
             self.seats.release(id);
             if self.hint.is_some_and(|(shown, _)| shown == id) {
                 self.hint = self.pads.first().map(|p| (p.id(), p.info.kind));
@@ -1066,6 +1228,18 @@ impl Input {
         to_canvas: impl Fn(WindowPos) -> Option<(i32, i32)>,
     ) -> InputFrame {
         let mut f = InputFrame::default();
+        let now = SystemTime::now();
+        let gap = now.duration_since(self.last_poll).unwrap_or_default().max(dt);
+        self.last_poll = now;
+        let wake = gap > Duration::from_secs(2);
+        let mut scan = wake.then_some("wake");
+        for p in &mut self.pads {
+            p.pressed = false;
+            if wake {
+                // Time asleep is not evidence that Back+Start stayed down.
+                p.hold.t = Duration::ZERO;
+            }
+        }
         for ev in events.poll_iter() {
             match ev {
                 Event::Quit { .. } => f.quit = true,
@@ -1081,24 +1255,48 @@ impl Input {
                 Event::Window {
                     win_event: WindowEvent::FocusGained,
                     ..
-                } => f.focus = Some(true),
-                Event::DropFile { filename, .. } => f.dropped_file = Some(PathBuf::from(filename)),
+                } => {
+                    f.focus = Some(true);
+                    scan = Some("focus");
+                }
+                Event::AppDidEnterForeground { .. } => scan = Some("foreground"),
+                Event::DropFile { filename, .. } => f.receive_drop(filename, true),
+                Event::DropText { filename, .. } => f.receive_drop(filename, false),
                 Event::TextInput { text, .. } if self.text_on => f.text.push_str(&text),
-                Event::ControllerDeviceAdded { which, .. } => self.open(which),
-                Event::ControllerDeviceRemoved { which, .. } => self.close(which),
-                Event::ControllerButtonDown { which, button, .. } => {
-                    f.pad.used = true;
-                    match button {
-                        Button::A | Button::B | Button::X | Button::Y | Button::LeftShoulder | Button::RightShoulder | Button::Start => {
-                            let back_held = self.pads.iter().any(|p| p.id() == which && p.ctrl.button(Button::Back));
-                            nav_button(&mut f.nav, button, back_held);
+                Event::ControllerDeviceAdded { .. } | Event::JoyDeviceAdded { .. } => scan = Some("add"),
+                Event::ControllerDeviceRemoved { which, .. } | Event::JoyDeviceRemoved { which, .. } => {
+                    self.close(which);
+                    scan = Some("remove");
+                }
+                Event::ControllerDeviceRemapped { which, .. } => {
+                    scan = Some("remap");
+                    if let Some(p) = self.pads.iter_mut().find(|p| p.id() == which && p.steam_slot.is_none()) {
+                        let name = p.ctrl.name();
+                        p.info.kind = kind_from(&name, sdl_kind(&p.ctrl), crate::config::is_steam_deck());
+                        p.info.name = name;
+                        if self.hint.is_some_and(|(id, _)| id == which) {
+                            self.hint = Some((which, p.info.kind));
                         }
-                        _ => {}
                     }
+                }
+                Event::ControllerButtonDown { which, button, .. } => {
+                    // An add and the first press can arrive together. Resolve the device
+                    // before interpreting Misc1, and ignore queued presses from lost pads.
+                    if !self.pads.iter().any(|p| p.id() == which) {
+                        self.scan(Duration::ZERO, Some("first press"));
+                    }
+                    let Some(p) = self.pads.iter_mut().find(|p| p.id() == which && p.ctrl.attached()) else {
+                        continue;
+                    };
+                    p.pressed = true;
+                    self.hint = Some((which, p.info.kind));
+                    f.pad.used = true;
+                    let back_held = p.ctrl.button(Button::Back);
+                    nav_button(&mut f.nav, button, back_held);
                     match button {
-                        Button::Y => f.pad.shift = true,
+                        Button::Y if !back_held => f.pad.shift = true,
                         Button::X => f.pad.layout = true,
-                        Button::Start => f.pad.start = true,
+                        Button::Start if !back_held => f.pad.start = true,
                         Button::Guide => f.menu = true,
                         Button::Touchpad => f.menu = true,
                         // Free on every pad and never pressed by accident: the left stick
@@ -1107,8 +1305,7 @@ impl Input {
                         // Misc1 is Share on Xbox and Capture on Switch pads, but the
                         // microphone mute on a DualSense.
                         Button::Misc1 => {
-                            let mute = self.pads.iter().any(|p| p.id() == which && p.info.kind == PadKind::PlayStation);
-                            f.screenshot |= !mute;
+                            f.screenshot |= p.info.kind != PadKind::PlayStation;
                         }
                         _ => {}
                     }
@@ -1203,6 +1400,10 @@ impl Input {
             }
         }
 
+        // Returning pads reclaim their seats before a new keyboard player can sit.
+        self.scan(dt, scan);
+        self.watch_steam_info(dt);
+
         f.turbo_on = self.turbo.tick();
         let ks = events.keyboard_state();
         let (keys, key_turbo) = key_bits(self.system, |sc| ks.is_scancode_pressed(sc));
@@ -1219,18 +1420,19 @@ impl Input {
             ks.is_scancode_pressed(Scancode::Right),
         ];
 
-        self.watch_steam_info(dt);
-
         for p in &mut self.pads {
             let b = p.buttons();
-            if b.active() {
+            let active = p.pressed || b.active();
+            // A held stick on another pad must not override the last button or key.
+            if active && !p.active && !f.pad.used && !f.key_used {
                 self.hint = Some((p.ctrl.instance_id(), p.info.kind));
             }
+            p.active = active;
             let (u, d, l, r) = b.dirs();
             for (acc, v) in dirs.iter_mut().zip([u, d, l, r]) {
                 *acc |= v;
             }
-            let (fired, progress) = p.hold.update(b.back && b.start, dt);
+            let (fired, progress) = p.hold.update(b.back && b.start, if wake { Duration::ZERO } else { dt });
             f.menu |= fired;
             f.menu_hold = f.menu_hold.max(progress);
             let (rewind, fast_forward, shot) = pad_hotkeys(&b);
@@ -1282,10 +1484,18 @@ impl Input {
     }
 
     /// Puts `text` on the system clipboard (Cmd+C / Ctrl+C on a screen with something to copy).
-    pub fn copy_text(&mut self, text: &str) {
+    pub fn copy_text(&mut self, text: &str) -> bool {
         if let Err(err) = self.clipboard.set_clipboard_text(text) {
             eprintln!("ebobo: clipboard: {err}");
+            return false;
         }
+        true
+    }
+
+    /// Connection order, including unseated pads. The instance id distinguishes twins;
+    /// activity covers the last poll only and never claims a seat.
+    pub fn pad_test(&self) -> impl Iterator<Item = (u32, &PadInfo, bool)> + '_ {
+        self.pads.iter().map(|p| (p.id(), &p.info, p.active))
     }
 
     /// Connected controllers: seated ones in seat order, then the rest in connect order.
@@ -1359,6 +1569,9 @@ mod tests {
         let kind = PadKind::Xbox;
         let b = PadButtons { back: true, north: true, west: true, ..Default::default() };
         assert_eq!(pad_bits(&mask_shot_combo(&b), kind), (pad::B, 0));
+        let overlap = PadButtons { start: true, ..b };
+        assert_eq!(pad_bits(&mask_shot_combo(&overlap), kind), (pad::B, 0));
+        assert_eq!(md_pad_bits(&mask_shot_combo(&overlap)), md_pad::A);
         // Without Back, North is A.
         let b = PadButtons { north: true, west: true, ..Default::default() };
         assert_eq!(pad_bits(&mask_shot_combo(&b), kind), (pad::A | pad::B, 0));
@@ -1490,6 +1703,54 @@ mod tests {
     }
 
     #[test]
+    fn input_drop_preserves_paths_and_separates_invites() {
+        let mut f = InputFrame::default();
+        f.receive_drop(r"C:\Games\Demo.nes".into(), true);
+        f.receive_drop(" ebobo://join/ABCDE\r\n".into(), false);
+        f.receive_drop("unrelated text".into(), false);
+        f.receive_drop("https://example.org/".into(), false);
+        assert_eq!(f.dropped_url.as_deref(), Some("ebobo://join/ABCDE"));
+        f.receive_drop("EBOBO://join/FGHIJ".into(), true);
+        assert_eq!(f.dropped_url.as_deref(), Some("EBOBO://join/FGHIJ"));
+        assert_eq!(f.dropped_file, Some(PathBuf::from(r"C:\Games\Demo.nes")));
+    }
+
+    #[test]
+    fn input_retry_survives_slow_frames_then_stops() {
+        let mut scan = Rescan::default();
+        assert!(scan.due(MS(0)));
+        assert!(!scan.due(MS(16)));
+        assert!(scan.due(MS(1200)));
+        assert!(!scan.due(MS(16)), "do not replay stale retries");
+        assert!(scan.due(MS(4300)), "catch late Steam pin");
+        assert!(!scan.due(MS(10000)));
+    }
+
+    #[test]
+    fn input_identical_pads_return_in_reverse_order() {
+        let mut seats = Seats::default();
+        let a = serial_key(0x054c, "AB:CD:01:02:03:04").unwrap();
+        let b = serial_key(0x054c, "AB:CD:01:02:03:05").unwrap();
+        assert_eq!(seats.sit(10, &a), Some(0));
+        assert_eq!(seats.sit(11, &b), Some(1));
+        seats.release(10);
+        seats.release(11);
+        assert_eq!(seats.rejoin(12, &b), Some(1));
+        assert_eq!(seats.rejoin(13, &serial_key(0x054c, "abcd01020304").unwrap()), Some(0));
+        assert_eq!(serial_key(0x054c, "00:00:00:00:00:00"), None);
+
+        seats.clear();
+        seats.sit(10, "model");
+        seats.sit(11, "model");
+        seats.release(10);
+        seats.release(11);
+        assert_eq!(seats.rejoin(12, "model"), None);
+        assert_eq!(seats.rejoin(13, "model"), None);
+        assert_eq!(seats.sit(13, "model"), Some(0));
+        assert_eq!(seats.sit(12, "model"), Some(1));
+    }
+
+    #[test]
     fn input_seat_back_on_reconnect() {
         let mut s = Seats::default();
         assert_eq!(s.sit(10, "ps5"), Some(0));
@@ -1512,6 +1773,38 @@ mod tests {
     }
 
     /// Needs SDL: run with `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy` and `--ignored`.
+    #[test]
+    #[ignore]
+    fn input_virtual_pad_recovers_missed_add_and_remove() {
+        use sdl2::sys;
+        let sdl = sdl2::init().unwrap();
+        let mut input = Input::new(&sdl).unwrap();
+        let mut pump = sdl.event_pump().unwrap();
+        let index = unsafe {
+            sys::SDL_JoystickAttachVirtual(sys::SDL_JoystickType::SDL_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0)
+        };
+        assert!(index >= 0);
+        let id = unsafe { sys::SDL_JoystickGetDeviceInstanceID(index) } as u32;
+        // The driver came up after the first pass, without an add event reaching Input.
+        pump.poll_iter().for_each(drop);
+        let f = input.poll(&mut pump, MS(150), |_| None);
+        assert!(f.pad_events.iter().any(|e| matches!(e, PadEvent::Connected(_))));
+        assert_eq!(input.pad_test().filter(|(i, _, _)| *i == id).count(), 1);
+        assert_eq!(unsafe { sys::SDL_JoystickDetachVirtual(index) }, 0);
+        pump.poll_iter().for_each(drop);
+        let f = input.poll(&mut pump, MS(3000), |_| None);
+        assert!(f.pad_events.iter().any(|e| matches!(e, PadEvent::Disconnected(_))));
+        assert!(!input.pad_test().any(|(i, _, _)| i == id));
+        // A button event still queued after unplug cannot activate a menu item.
+        sdl.event().unwrap().push_event(Event::ControllerButtonDown {
+            timestamp: 0,
+            which: id,
+            button: Button::A,
+        }).unwrap();
+        let f = input.poll(&mut pump, MS(16), |_| None);
+        assert!(!f.nav.confirm && !f.pad.used);
+    }
+
     #[test]
     #[ignore]
     fn input_virtual_pads_sit_by_first_press() {
@@ -1546,6 +1839,12 @@ mod tests {
         press(second, Button::A, true);
         let f = poll(&mut input);
         assert_eq!((f.pads, f.seated), ([0; 4], 0));
+        let activity = |input: &Input| input.pad_test().map(|(id, _, held)| (id as i32, held)).collect::<Vec<_>>();
+        assert_eq!(activity(&input), [(first, false), (second, true)]);
+        let f = input.poll(&mut pump, MS(3000), |_| None);
+        assert_eq!(activity(&input), [(first, false), (second, true)]);
+        assert!(f.pad_events.is_empty(), "wake duplicated an existing pad");
+        let mut poll = |input: &mut Input| input.poll(&mut pump, MS(16), |_| None);
 
         input.set_seating(true);
         let f = poll(&mut input);
@@ -1556,6 +1855,9 @@ mod tests {
         let f = poll(&mut input);
         assert_ne!(f.pads[1] & u16::from(pad::B), 0);
         assert_eq!(f.seated, 2);
+        assert_eq!(input.hint.map(|h| h.0), Some(first as u32));
+        poll(&mut input);
+        assert_eq!(input.hint.map(|h| h.0), Some(first as u32), "older held pad stole the glyphs");
 
         press(first, Button::X, false);
         press(second, Button::A, false);
@@ -1760,11 +2062,15 @@ mod tests {
         poll(&mut input);
         press(Button::Y, true);
         let f = poll(&mut input);
-        assert!(f.screenshot && !f.nav.fav);
+        assert!(f.screenshot && !f.nav.fav && !f.pad.shift);
         press(Button::Y, false);
         // Back+Start is the menu hold: no options press.
         press(Button::Start, true);
-        assert!(!poll(&mut input).nav.options);
+        let f = poll(&mut input);
+        assert!(!f.nav.options && !f.pad.start);
+        let f = input.poll(&mut pump, MS(3000), |_| None);
+        assert!(!f.menu, "suspend must not complete a hold");
+        let mut poll = |input: &mut Input| input.poll(&mut pump, MS(16), |_| None);
         press(Button::Start, false);
         press(Button::Back, false);
         poll(&mut input);

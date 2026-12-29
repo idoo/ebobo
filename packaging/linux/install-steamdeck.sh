@@ -7,26 +7,9 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 dest="$HOME/Applications/ebobo"
 
-mkdir -p "$dest"
-install -m 755 "$here/ebobo" "$dest/ebobo"
-if [ -f "$here/ebobo.png" ]; then
-    install -m 644 "$here/ebobo.png" "$dest/ebobo.png"
-fi
-
-apps="$HOME/.local/share/applications"
-mkdir -p "$apps"
+bash "$here/install-linux.sh"
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 desktop="$apps/ebobo.desktop"
-cat > "$desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=ebobo
-Comment=NES and Mega Drive online with friends
-Exec=$dest/ebobo
-Icon=$dest/ebobo.png
-Terminal=false
-Categories=Game;Emulator;
-EOF
-chmod +x "$desktop"
 
 # Desktop icon for Desktop Mode (executable, so Plasma launches it without asking).
 desk="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
@@ -36,13 +19,6 @@ fi
 if [ -d "$desk" ]; then
     install -m 755 "$desktop" "$desk/ebobo.desktop"
 fi
-
-# A ROM folder ebobo always scans (EmuDeck's ~/Emulation/roms folders are scanned too).
-mkdir -p "$HOME/ROMs"
-
-version="$("$dest/ebobo" --version 2>/dev/null || echo ebobo)"
-echo "$version installed to $dest"
-echo "Put NES or Mega Drive ROMs (.nes .md .gen .zip) into ~/ROMs (or EmuDeck's Emulation/roms)."
 
 # Steam Game Mode artwork (capsule, hero, logo, icon) for the shortcut. Steam names grid
 # files by the shortcut's appid, which only shortcuts.vdf knows; never fails the install.

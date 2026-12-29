@@ -1,6 +1,7 @@
-# ebobo network protocol (v5)
+# ebobo network protocol (v6)
 
-Up to 4 players. Peer 0 is the host (controller 1 by default), guests get ids 1..3.
+Up to 4 players. Peer 0 creates the room (controller 1 by default). Hosting can move
+to another seated device without changing anyone's peer id, routes or controllers.
 GGRS runs as a full mesh: every peer exchanges inputs with every other peer, each pair over
 its own route (direct UDP when hole punching works, otherwise relayed through the signaling
 server's WebSocket).
@@ -30,10 +31,13 @@ Default URL: `https://ebobo-signal.<account>.workers.dev` (client config `server
   - `400 bad_request`: bad code, role or missing upgrade header (`426` if not websocket).
   - `409 room_taken`: role=host and the room already has a host (connected or away, 1.3).
   - `404 no_room`: role=guest and the room has no host.
-  - `409 room_full`: role=guest and 4 peers are connected or away.
+  - `409 room_full`: no compatible device slot is free, counting connected and away devices.
   - `409 bad_rejoin`: `rejoin` with an unknown/expired id, a wrong `secret` or another role.
   - `409 room_locked`: role=guest and the host locked the room (game started).
-- Peer ids: host = 0; a guest gets the lowest free id in 1..3.
+- `&party=1` opts into six devices (ids 0..5, still only four controllers) and host transfer.
+  Guests get the lowest free id. Legacy rooms allow four devices and require host 0.
+  `welcome.host` identifies the current host. `joined` and `welcome.peers` include a public
+  `party` identifier for each opted-in connection; unlike its numeric id it is never reused.
 
 ### Text frames (JSON, UTF-8)
 
@@ -48,8 +52,18 @@ Server → client:
 | `{"t":"left","id":<n>}` | to everyone else when a peer left on purpose, or stayed away past the grace period |
 
 When the host leaves (close 1000/1005) or stays away past the grace period, every guest gets
-`left` for id 0 and the server closes the guests' sockets with close code `4000` reason
+`left` for the current host id and the server closes the guests' sockets with close code `4000` reason
 `host_left`; the room is gone.
+
+In the lobby, including after regrouping, the host may pass the room to a connected player
+who holds the ROM. If resuming, it sends the state to that player over the saved-game channel
+and waits for the complete ACK before sending `{"t":"transfer","id":n,"party":"…","handover":{…}}`
+to the server. `handover` names the game, company, seat order, veterans, regroup flag, save
+policy and verified state descriptor, never ROM or state bytes. The server checks authority
+and the target's current incarnation, replies `{"t":"refused"}` on a stale target, or changes
+both roles and announces `{"t":"host","host":n}`. Only the successor gets `handover`, also on
+rejoin. Each device reconnects with its original URL, id and private secret. The previous
+host can leave without closing the room. Direct IP has no transfer.
 
 Client → server:
 
@@ -200,8 +214,8 @@ All little-endian. Max packet 1200 bytes.
 | 0x03 | KEEPALIVE | empty |
 | 0x10 | CTRL | `seq: u32`, JSON bytes (lobby message, section 4) |
 | 0x11 | CTRL_ACK | `seq: u32` |
-| 0x20 | ROM_CHUNK | `offset: u32`, `total: u32`, data (≤ 1024 bytes) |
-| 0x21 | ROM_ACK | `next: u32` (all bytes below `next` received) |
+| 0x20 | ROM_CHUNK | `game: u32`, `offset: u32`, `total: u32`, data (≤ 1024 bytes) |
+| 0x21 | ROM_ACK | `game: u32`, `next: u32` (all bytes below `next` received) |
 | 0x22 | STATE_CHUNK | `id: u32`, `total: u32`, `crc32: u32`, `index: u16`, data (1-1024 bytes) |
 | 0x23 | STATE_ACK | `id: u32`, bitmap of the chunks held (bit `i % 8` of byte `i / 8`, ≤ 128 bytes) |
 | 0x30 | GGRS | bincode 1.3 of `ggrs::Message` |
@@ -235,19 +249,26 @@ a chunk that stays unacked for that peer's CTRL RTO. A state is at most 1 MiB.
 Host → each guest, as soon as the route is up:
 
 ```json
-{"t":"game","proto":4,"core":"0.1.0","name":"Ivan","rom":{"crc32":"1a2b3c4d","size":131088,"name":"Test Game (USA).nes"},"region":0,"four_score":false}
+{"t":"game","game":0,"proto":6,"core":"0.1.0","name":"Ivan","rom":{"crc32":"1a2b3c4d","header":123456789,"size":131088,"name":"Test Game (USA).nes"},"region":0,"four_score":false}
 ```
 
-`region` is the console region as one byte: 0 NTSC, 1 PAL, 2 Japan (a NES plays Japan as
+The host may select another game in this room. `game` starts at zero and increases for each
+selection, even when switching back. Both sides ignore old announcements, readiness, ROM
+transfers, acknowledgements and starts. The host clears ready flags and the previous save
+choice, keeps occupied seats in order and sends the new announcement on the existing routes.
+`rom.header` is the numeric CRC-32 of the first 16 bytes: a local copy with the same game
+CRC but different NES mapper, mirroring or controller header must be replaced for this session.
+
+`region` is the host's solo region choice as one byte: 0 NTSC, 1 PAL, 2 Japan (a NES plays Japan as
 NTSC). A `game` without a known region code is malformed: the guest fails as for a missing
 `crc32`. The ROM's CRC-32 (`ebobo_console::identify`) names both the game and its system (NES
 or Mega Drive); there is no separate system field.
 
-Guest → host: `{"t":"rom","have":true,"name":"Sasha","proto":4,"ver":"0.1.0"}` (the guest
+Guest → host: `{"t":"rom","game":0,"have":true,"name":"Sasha","proto":6,"ver":"0.1.0"}` (the guest
 looked the CRC up in its library; `name` is the guest's nickname, needed in direct-IP mode where
 no server announces it; `ver` is the guest's ebobo version). If `have` is false the host streams
 the raw ROM file (header included) with ROM_CHUNK; the guest identifies the file, checks its
-CRC-32 and answers the same `rom` message with `have: true`, or `{"t":"error","msg":"rom_crc"}`.
+CRC-32 and answers the same `rom` message with `have: true`, or `{"t":"error","game":0,"msg":"rom_crc"}`.
 
 Versions: peers play together only with the same `proto` **and** the same ebobo version
 (`core` in `game`, `ver` in `rom`), so e.g. a Mac and a Steam Deck build of different releases
@@ -257,7 +278,7 @@ with a different or missing `proto`/`ver` sends the guest the same error (the gu
 `NetError::Version`), reports `NetError::Version` itself and never counts that guest as ready,
 so the game cannot start with it.
 
-Guest → host whenever its state changes: `{"t":"ready","links":[0,2]}` = ROM loaded plus the
+Guest → host whenever its state changes: `{"t":"ready","game":0,"links":[0,2]}` = ROM loaded plus the
 peer ids it has a decided route to.
 
 Seats: a room has 4 seats (controller ports) and a device may bring 1-4 local players, one seat
@@ -285,7 +306,7 @@ estimator steady samples for the input delay.
 Host → every guest whenever anything changes (lobby UI):
 
 ```json
-{"t":"players","list":[{"id":0,"name":"Ivan","route":"self","rtt":0,"ready":true,"seats":1},{"id":1,"name":"Sasha","route":"direct","rtt":34,"ready":true,"seats":2}],"resume":{"kind":"last","saved_at":1794690000},"order":[0,1,1],"saves":"all","regrouped":false}
+{"t":"players","game":0,"company":0,"list":[{"id":0,"name":"Ivan","route":"self","rtt":0,"ready":true,"seats":1},{"id":1,"name":"Sasha","route":"direct","rtt":34,"ready":true,"seats":2}],"resume":{"kind":"last","saved_at":1794690000},"order":[0,1,1],"saves":"all","regrouped":false}
 ```
 
 `resume` is what the host will start from: `null` for a new game, or its saved game: `kind`
@@ -302,8 +323,12 @@ The host may start when ≥ 2 peers are present and every guest is ready with li
 present peers (empty seats are nobody). It sends to every guest:
 
 ```json
-{"t":"start","slots":[0,0,1],"delay":2,"auto":true,"four_score":true,"saves":"all"}
+{"t":"start","game":0,"company":0,"slots":[0,0,1],"delay":2,"auto":true,"four_score":true,"saves":"all"}
 ```
+
+`company` in `players` and `start` is the host's persistent save group (`u32`), independent
+of the room code and player names. Zero selects the original shared saves. The value in
+`start` is authoritative even if a lobby update is still in flight.
 
 The room is not locked at start: the server keeps admitting guests while the game runs (see
 "Joining a running game" below).

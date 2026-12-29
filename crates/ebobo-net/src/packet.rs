@@ -18,6 +18,7 @@ pub mod kind {
     pub const STATE_CHUNK: u8 = 0x22;
     pub const STATE_ACK: u8 = 0x23;
     pub const GGRS: u8 = 0x30;
+    pub const WATCH: u8 = 0x31;
     pub const BYE: u8 = 0x3F;
 }
 
@@ -28,14 +29,15 @@ pub enum Packet<'a> {
     Keepalive,
     Ctrl { seq: u32, json: &'a [u8] },
     CtrlAck { seq: u32 },
-    RomChunk { offset: u32, total: u32, data: &'a [u8] },
-    RomAck { next: u32 },
+    RomChunk { game: u32, offset: u32, total: u32, data: &'a [u8] },
+    RomAck { game: u32, next: u32 },
     /// One chunk of the saved game the host starts from: transfer `id`, the `total` size and
     /// CRC-32 of the whole state, the chunk `index` and its bytes.
     StateChunk { id: u32, total: u32, crc: u32, index: u16, data: &'a [u8] },
     /// The chunks of transfer `id` the guest holds: bit `i % 8` of byte `i / 8` = chunk `i`.
     StateAck { id: u32, have: &'a [u8] },
     Ggrs(&'a [u8]),
+    Watch(&'a [u8]),
     Bye,
 }
 
@@ -67,13 +69,13 @@ impl<'a> Packet<'a> {
             kind::CTRL => Some(Packet::Ctrl { seq: u32_at(0)?, json: &body[4..] }),
             kind::CTRL_ACK => (body.len() == 4).then_some(Packet::CtrlAck { seq: u32_at(0)? }),
             kind::ROM_CHUNK => {
-                let data = body.get(8..)?;
+                let data = body.get(12..)?;
                 if data.len() > ROM_CHUNK_DATA {
                     return None;
                 }
-                Some(Packet::RomChunk { offset: u32_at(0)?, total: u32_at(4)?, data })
+                Some(Packet::RomChunk { game: u32_at(0)?, offset: u32_at(4)?, total: u32_at(8)?, data })
             }
-            kind::ROM_ACK => (body.len() == 4).then_some(Packet::RomAck { next: u32_at(0)? }),
+            kind::ROM_ACK => (body.len() == 8).then_some(Packet::RomAck { game: u32_at(0)?, next: u32_at(4)? }),
             kind::STATE_CHUNK => {
                 let data = body.get(14..)?;
                 if data.is_empty() || data.len() > STATE_CHUNK_DATA {
@@ -84,6 +86,7 @@ impl<'a> Packet<'a> {
             }
             kind::STATE_ACK => Some(Packet::StateAck { id: u32_at(0)?, have: &body[4..] }),
             kind::GGRS => Some(Packet::Ggrs(body)),
+            kind::WATCH if buf.len() <= MAX_PACKET => Some(Packet::Watch(body)),
             kind::BYE => body.is_empty().then_some(Packet::Bye),
             _ => None,
         }
@@ -110,14 +113,16 @@ impl<'a> Packet<'a> {
                 out.push(kind::CTRL_ACK);
                 out.extend_from_slice(&seq.to_le_bytes());
             }
-            Packet::RomChunk { offset, total, data } => {
+            Packet::RomChunk { game, offset, total, data } => {
                 out.push(kind::ROM_CHUNK);
+                out.extend_from_slice(&game.to_le_bytes());
                 out.extend_from_slice(&offset.to_le_bytes());
                 out.extend_from_slice(&total.to_le_bytes());
                 out.extend_from_slice(data);
             }
-            Packet::RomAck { next } => {
+            Packet::RomAck { game, next } => {
                 out.push(kind::ROM_ACK);
+                out.extend_from_slice(&game.to_le_bytes());
                 out.extend_from_slice(&next.to_le_bytes());
             }
             Packet::StateChunk { id, total, crc, index, data } => {
@@ -135,6 +140,10 @@ impl<'a> Packet<'a> {
             }
             Packet::Ggrs(body) => {
                 out.push(kind::GGRS);
+                out.extend_from_slice(body);
+            }
+            Packet::Watch(body) => {
+                out.push(kind::WATCH);
                 out.extend_from_slice(body);
             }
             Packet::Bye => out.push(kind::BYE),

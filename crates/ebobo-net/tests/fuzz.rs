@@ -68,8 +68,8 @@ fn every_variant_round_trips() {
             Packet::Keepalive,
             Packet::Ctrl { seq: a as u32, json: &json },
             Packet::CtrlAck { seq: a as u32 },
-            Packet::RomChunk { offset: a as u32, total: (a >> 32) as u32, data: &data },
-            Packet::RomAck { next: a as u32 },
+            Packet::RomChunk { game: a.rotate_left(7) as u32, offset: a as u32, total: (a >> 32) as u32, data: &data },
+            Packet::RomAck { game: (a >> 32) as u32, next: a as u32 },
             Packet::Ggrs(&ggrs),
             Packet::Bye,
         ];
@@ -86,6 +86,6 @@ fn every_variant_round_trips() {
     }
     // Oversized ROM chunk data is rejected rather than accepted.
     let big = vec![0u8; ROM_CHUNK_DATA + 1];
-    let bytes = Packet::RomChunk { offset: 0, total: 0, data: &big }.to_vec();
+    let bytes = Packet::RomChunk { game: 1, offset: 0, total: 0, data: &big }.to_vec();
     assert_eq!(Packet::parse(&bytes), None);
 }

@@ -24,6 +24,7 @@ fn cfg(nick: &str, mode: LobbyMode, lookup: Box<dyn Fn(u32) -> Option<Vec<u8>> +
         mode,
         force_relay: false,
         input_delay: None,
+        region: None,
         rom_lookup: lookup,
     }
 }
@@ -140,13 +141,107 @@ fn lobby_direct_transfers_four_megabyte_rom() {
     println!("4 MB ROM handed over in {:?}", started.elapsed());
 }
 
+fn small_rom() -> Vec<u8> {
+    let mut rom = vec![0; 16 + 16384];
+    rom[..5].copy_from_slice(b"NES\x1a\x01");
+    rom
+}
+
+#[test]
+fn lobby_direct_switches_game_with_same_library_crc_and_new_header() {
+    let port = free_port();
+    let first = small_rom();
+    let mut second = first.clone();
+    second[6] = 1; // Mirroring is not covered by the library CRC.
+    assert_eq!(ebobo_console::identify(&first).unwrap().crc32, ebobo_console::identify(&second).unwrap().crc32);
+    let mut config = cfg(
+        "Host",
+        LobbyMode::HostDirect { port, rom: first.clone(), rom_name: "first".into() },
+        Box::new(|_| None),
+    );
+    config.region = Some(Region::Japan);
+    let mut host = Lobby::start(config);
+    host.set_company_id(42);
+    host.set_seats(2);
+    host.set_resume(Some(live_resume()));
+    let mut guest = Lobby::start(cfg(
+        "Guest",
+        LobbyMode::JoinDirect { addr: format!("127.0.0.1:{port}") },
+        Box::new(move |_| Some(first.clone())),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let h = host.status();
+        if h.can_start && guest.status().resume.is_some() {
+            assert_eq!(h.host_game.unwrap().1, Region::Japan);
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial game not ready");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.change_game(second.clone(), "second".into(), Some(Region::Pal));
+    loop {
+        let h = host.status();
+        if h.can_start && h.rom_name.as_deref() == Some("second") {
+            assert!(h.resume.is_none());
+            break;
+        }
+        assert!(Instant::now() < deadline, "second game not ready");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    host.start_game();
+    for game in take_all(&mut [&mut host, &mut guest], 5) {
+        assert_eq!(game.rom, second);
+        assert_eq!(game.region, Region::Pal);
+        assert_eq!(game.company_id, 42);
+        assert_eq!(game.slots, [PeerId(0), PeerId(0), PeerId(1)]);
+        assert!(game.state.is_none());
+    }
+}
+
+#[test]
+fn game_change_rejects_late_ready_rom_and_transfer_packets() {
+    let mut h = host_worker(&[1]);
+    let guest = PeerId(1);
+    h.regrouped = true;
+    h.order.insert(1, EMPTY_SEAT);
+    h.change_game(small_rom(), "next".into(), None);
+    assert!(!h.regrouped);
+    assert_eq!(h.order, [PeerId(0), guest]);
+    h.on_ctrl(guest, &json!({"t":"ready","game":0,"links":[0]}));
+    h.on_ctrl(guest, &json!({"t":"rom","game":0,"have":true}));
+    assert!(!h.can_start());
+    assert_eq!(h.peers[&guest].rom, RomState::Unknown);
+    h.on_ctrl(guest, &json!({"t":"rom","game":1,"have":false,"proto":PROTOCOL_VERSION,"ver":h.version}));
+    h.on_packet(guest, &Packet::RomAck { game: 0, next: 1024 }.to_vec());
+    assert_eq!(h.peers[&guest].xfer.as_ref().unwrap().next, 0);
+
+    let mut g = guest_worker();
+    g.mesh = Some(loopback_link().into_mesh());
+    let announcement = |id| json!({"t":"game","game":id,"core":local_version("T"),"proto":PROTOCOL_VERSION,
+        "region":1,"rom":{"name":"next","crc32":"01020304","header":0}});
+    g.guest_ctrl("players", &json!({"game":2,"company":7,"list":[],"resume":{"kind":"save","saved_at":9}}));
+    g.on_game(&announcement(1));
+    assert_eq!(g.game_id, 0, "don't pair the previous game with the new group's save");
+    g.on_game(&announcement(2));
+    assert_eq!(g.company_id, 7);
+    assert_eq!(g.resume_info(), Some(ResumeInfo { kind: ResumeKind::Save, saved_at: 9 }));
+    g.on_game(&announcement(1));
+    assert_eq!(g.game_id, 2);
+    assert!(g.rom.is_none());
+    let late = Packet::RomChunk { game: 1, offset: 0, total: 1024, data: &[0; 1024] };
+    g.on_packet(PeerId(0), &late.to_vec());
+    assert!(g.rx.is_none());
+    assert_eq!(g.stage, Stage::Lobby);
+}
+
 /// The `game` message carries the region as its one-byte code; a code no console has is a
 /// malformed message: the guest fails, holds no game info and asks for no ROM.
 #[test]
 fn game_message_with_unknown_region_is_refused() {
     let msg = |region: Value| {
         json!({"t": "game", "proto": PROTOCOL_VERSION, "core": local_version("T"), "name": "H",
-            "rom": {"crc32": "1a2b3c4d", "size": 16, "name": "t.nes"}, "region": region, "four_score": false})
+            "rom": {"crc32": "1a2b3c4d", "header": 0, "size": 16, "name": "t.nes"}, "region": region, "four_score": false})
     };
     for (code, region) in [(0, Region::Ntsc), (1, Region::Pal), (2, Region::Japan)] {
         assert_eq!(Region::from_code(region.code()), Some(region));
@@ -243,6 +338,56 @@ fn live_resume() -> Resume {
 
 #[test]
 #[ignore]
+fn lobby_live_regroup_transfer_host() {
+    let room = |nick, mode| {
+        let mut c = cfg(nick, mode, Box::new(|_| None));
+        if let Ok(server) = std::env::var("EBOBO_TEST_SERVER") {
+            c.server = server;
+        }
+        c.force_relay = true;
+        Lobby::start(c)
+    };
+    let mut creator = room("Creator", LobbyMode::HostRoom { rom: small_rom(), rom_name: "test".into() });
+    creator.set_company_id(42);
+    let wait = |l: &Lobby, check: &dyn Fn(&LobbyStatus) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = l.status();
+            assert!(s.error.is_none() && Instant::now() < deadline, "host={:?}, error={:?}, order={:?}", s.host_id, s.error, s.order);
+            if check(&s) {
+                break s;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let code = wait(&creator, &|s| s.code.is_some()).code.unwrap();
+    let mut next = room("Successor", LobbyMode::JoinRoom { code: code.clone() });
+    wait(&creator, &|s| s.can_start);
+    creator.start_game();
+    let mut games = take_all(&mut [&mut creator, &mut next], 15);
+    let guest_link = games.pop().unwrap().link;
+    let resume = live_resume();
+    creator.regroup(games.pop().unwrap().link, vec![], Some(resume.clone()));
+    next.regroup(guest_link, vec![], None);
+    wait(&creator, &|s| s.regrouped && s.can_start);
+    creator.transfer_host(PeerId(1));
+    let promoted = wait(&next, &|s| s.is_host && s.can_start);
+    assert_eq!(promoted.code.as_ref(), Some(&code));
+    assert_eq!(promoted.company_id, 42);
+    assert!(promoted.regrouped);
+    assert_eq!(promoted.order, [PeerId(0), PeerId(1)]);
+    wait(&creator, &|s| !s.is_host && s.host_id == PeerId(1));
+    next.start_game();
+    for g in take_all(&mut [&mut creator, &mut next], 15) {
+        assert_eq!(g.link.host_id(), PeerId(1));
+        assert_eq!(g.slots, promoted.order);
+        assert!(g.state.as_ref() == Some(&resume.state));
+        assert!(g.rom == small_rom());
+    }
+}
+
+#[test]
+#[ignore]
 fn lobby_live_three_players() {
     live_three(false, None);
 }
@@ -305,8 +450,11 @@ fn blank_status() -> LobbyStatus {
         code: None,
         me: None,
         is_host: false,
+        host_id: PeerId(0),
         players: Vec::new(),
         rom_name: None,
+        host_game: None,
+        company_id: 0,
         can_start: false,
         error: None,
         resume: None,
@@ -319,7 +467,9 @@ fn blank_status() -> LobbyStatus {
 /// A worker without a mesh (nothing is sent): the lobby logic driven by hand.
 fn bare_worker(is_host: bool, me: u8) -> Worker {
     let (tx, _rx) = mpsc::channel();
-    let mut w = Worker::new(Arc::new(Mutex::new(blank_status())), tx, "T".into(), None, Box::new(|_| None), is_host);
+    let mut w = Worker::new(
+        Arc::new(Mutex::new(blank_status())), tx, "T".into(), None, Box::new(|_| None), is_host, Default::default(),
+    );
     w.me = Some(PeerId(me));
     w.stage = Stage::Lobby;
     w
@@ -329,7 +479,7 @@ fn bare_worker(is_host: bool, me: u8) -> Worker {
 fn host_alone() -> Worker {
     let mut w = bare_worker(true, 0);
     w.host_rom =
-        Some(HostRom { bytes: vec![0; 16], name: "t.nes".into(), crc: 0, region: Region::Ntsc, four_score: false });
+        Some(HostRom { bytes: Arc::new(vec![0; 16]), name: "t.nes".into(), crc: 0, region: Region::Ntsc, four_score: false });
     w
 }
 
@@ -356,7 +506,7 @@ fn add_guest(w: &mut Worker, g: u8, guests: &[u8]) {
 fn guest_worker() -> Worker {
     let mut w = bare_worker(false, 1);
     w.rom = Some(vec![0; 16]);
-    w.game = Some(GameInfo { crc: 0, rom_name: "t.nes".into(), region: Region::Ntsc });
+    w.game = Some(GameInfo { crc: 0, header: 0, rom_name: "t.nes".into(), region: Region::Ntsc });
     w
 }
 
@@ -567,6 +717,35 @@ fn start_called_off_after_ten_seconds_leaves_host_startable() {
     assert!(h.offer.is_none());
 }
 
+#[test]
+fn late_joiner_receives_save_only_after_game_is_ready() {
+    let mut h = host_worker(&[1]);
+    h.set_resume(Some(Resume { kind: ResumeKind::Last, saved_at: 5, state: noise(900, 4) }));
+    h.start_game();
+    let id = PeerId(2);
+    h.on_event(MeshEvent::RouteUp { id, kind: RouteKind::Direct });
+    h.on_packet(PeerId(1), &full_ack(&h));
+    h.drive_offer(Instant::now());
+    assert!(!h.offer.as_ref().unwrap().tx.contains_key(&id));
+    h.on_ctrl(id, &json!({"t":"ready","links":[0,1]}));
+    h.on_ctrl(PeerId(1), &json!({"t":"ready","links":[0,2]}));
+    h.drive_offer(Instant::now());
+    assert!(h.offer.as_ref().unwrap().tx.contains_key(&id));
+    h.on_packet(id, &full_ack(&h));
+    h.drive_offer(Instant::now());
+    assert_eq!(h.pending_start.unwrap().slots, [PeerId(0), PeerId(1), id]);
+}
+
+#[test]
+fn delayed_save_chunk_cannot_displace_verified_retry() {
+    let mut guest = guest_worker();
+    let bytes = noise(400, 7);
+    let crc = ebobo_console::crc32(&[&bytes]);
+    guest.on_packet(PeerId(0), &chunk_packet(2, &bytes, crc, 0));
+    guest.on_packet(PeerId(0), &chunk_packet(1, &bytes, crc, 0));
+    let state = json!({"id":2,"size":bytes.len(),"crc32":format!("{crc:08x}")});
+    assert_eq!(guest.take_state(&state), Some(bytes));
+}
 /// A guest leaving during the transfer does not hold the start back: it goes out to the rest.
 #[test]
 fn guest_leaving_mid_transfer_does_not_block_start() {

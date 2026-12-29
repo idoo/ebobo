@@ -10,9 +10,11 @@ No games included. Bring your own ROMs.
 
 ## Install
 
-**Mac** (macOS 11+): unzip [ebobo-mac.zip](https://github.com/idoo/ebobo/releases/latest/download/ebobo-mac.zip) and drag ebobo.app to Applications.
+**Mac** (macOS 11+): open [ebobo-mac.dmg](https://github.com/idoo/ebobo/releases/latest/download/ebobo-mac.dmg) and drag ebobo to Applications.
 
-**Windows** (10 or later, 64-bit): unzip [ebobo-windows.zip](https://github.com/idoo/ebobo/releases/latest/download/ebobo-windows.zip) and run ebobo.exe. Windows may warn about an unknown publisher: More info, then Run anyway.
+**Windows** (10 or later, 64-bit): run [ebobo-setup.exe](https://github.com/idoo/ebobo/releases/latest/download/ebobo-setup.exe) or unzip the [portable edition](https://github.com/idoo/ebobo/releases/latest/download/ebobo-windows.zip).
+
+**Linux** (x86_64): extract [ebobo-linux-x86_64.tar.gz](https://github.com/idoo/ebobo/releases/latest/download/ebobo-linux-x86_64.tar.gz) and run `bash ebobo-linux/install.sh`.
 
 **Steam Deck**: in Desktop Mode open Konsole and run
 
@@ -32,6 +34,10 @@ Arrows move, X is A, Z is B, Enter is Start, right Shift is Select, Esc opens th
 
 PlayStation, Xbox and Switch gamepads work over USB or Bluetooth. Settings has an HD filter and three picture effects: an old CRT TV, a studio monitor and a handheld LCD.
 
+In the room, press a button to check which controller responds. Copy the invitation with Ctrl+C or Cmd+C. It includes the server address. Choose Watch on the join screen to follow the game without taking a seat.
+
+The host can change games, name a group to keep its saves separate, or hand the room to another player. During play the host can rewind everyone by five seconds. The pause menu also lets you watch or save the last 30 seconds as an AVI in Pictures.
+
 ## Building
 
 ```sh
@@ -39,9 +45,14 @@ cargo run --release -p ebobo
 scripts/fetch-test-roms.sh && scripts/fetch-md-test-roms.sh && cargo test
 ```
 
-Both cores are written from scratch. The Mega Drive one is new and has been checked on free homebrew and demos only, so open an issue if a game misbehaves.
+To build installers from a clean commit on a Mac with Docker, run `LOCAL_ONLY=1 scripts/release.sh v0.7.0`. This writes to `dist/` without pushing a tag or publishing a release.
+
+## Mods
+
+Put `Game.ips` or `Game.Hard.bps` beside `Game.nes`. Each variant appears alongside the original with its own saves. If several games share a name, include the extension: `Game.nes.Hard.ips`. BPS checks the source revision. With IPS you need to match it yourself.
 
 For game mods, give your coding agent the [ROM modding skill](.agents/skills/modding-ebobo-games/SKILL.md) and your own ROM. Keep the mod in a separate project.
+Compare two headless captures with `python3 scripts/headless_diff.py before after`.
 
 ## Run your own room server
 

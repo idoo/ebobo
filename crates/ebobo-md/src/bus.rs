@@ -459,6 +459,7 @@ impl ebobo_m68k::Bus for M68kView<'_> {
         let m = &mut *self.0;
         let addr = addr & 0xFF_FFFE;
         match addr {
+            0x00_0000..=0x3F_FFFF => m.cart.write16(&mut m.s.cart, addr, val),
             0xA1_1100 => m.set_busreq(val & 0x0100 != 0),
             0xA1_1200 => m.set_z80_reset(val & 0x0100 != 0),
             _ if is_vdp(addr) => match addr & 0x1E {

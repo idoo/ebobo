@@ -106,7 +106,7 @@ pub(crate) fn recv_udp_from(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(u
 pub(crate) struct Transport {
     udp: UdpSocket,
     v6: bool,
-    routes: [Option<Route>; 4],
+    routes: [Option<Route>; crate::MAX_PEERS],
     by_addr: HashMap<SocketAddr, PeerId>,
     relay: Option<RelayHandle>,
     buf: Vec<u8>,
@@ -119,7 +119,7 @@ impl Transport {
         Transport {
             v6: is_v6(&udp),
             udp,
-            routes: [None; 4],
+            routes: [None; crate::MAX_PEERS],
             by_addr: HashMap::new(),
             relay,
             buf: vec![0; 1500],
@@ -171,7 +171,7 @@ impl Transport {
 
     /// Peers that currently have a route.
     pub(crate) fn peers(&self) -> Vec<PeerId> {
-        (0..4u8).map(PeerId).filter(|p| self.route(*p).is_some()).collect()
+        (0..crate::MAX_PEERS as u8).map(PeerId).filter(|p| self.route(*p).is_some()).collect()
     }
 
     /// Sends one packet to a routed peer; silently dropped when there is no route.

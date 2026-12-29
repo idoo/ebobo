@@ -36,6 +36,8 @@ pub struct Config {
     pub volume: f32,
     /// Fast-forward button toggles instead of acting only while held.
     pub ff_toggle: bool,
+    /// Show one predicted frame ahead during normal-speed solo play.
+    pub run_ahead: bool,
     /// Hardware 8-sprites-per-line limit (display only; each peer may differ).
     pub sprite_limit: SpriteLimit,
     /// Check GitHub for a newer ebobo on start and install it (Settings ▸ Advanced).
@@ -98,6 +100,7 @@ impl Default for Config {
             screen: ScreenMode::Stretch,
             effect: crate::crt::Effect::Off,
             input_delay: None,
+            run_ahead: false,
             force_relay: false,
             direct_port: ebobo_net::DEFAULT_DIRECT_PORT,
             last_join_addr: String::new(),

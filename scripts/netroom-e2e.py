@@ -3,6 +3,8 @@
 
     scripts/netroom-e2e.py target/debug/ebobo game.nes [--phases SJRKHO] [--slow 2] [--base DIR]
 
+Set EBOBO_SERVER to test against your own server, e.g. http://127.0.0.1:8787.
+
 Phases (each a fresh set of processes):
   S  two devices with two players each: the game starts with controllers [0,0,1,1]
   J  a third device joins a running two-player game: everyone goes back to the room and the
@@ -34,6 +36,8 @@ class Proc:
         self.tag, self.home, self.lines = tag, home, []
         self.shot = os.path.join(base, tag + ".png")
         cmd = [binary, *args, "--windowed", "--exit-after", str(round(secs * SLOW)), "--screenshot", self.shot, "--screenshot-size", "512x480"]
+        if os.environ.get("EBOBO_SERVER"):
+            cmd.extend(["--server", os.environ["EBOBO_SERVER"]])
         self.p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         threading.Thread(target=lambda: self.lines.extend(self.p.stdout), daemon=True).start()
 

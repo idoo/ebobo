@@ -24,7 +24,7 @@ pub struct BusState {
     apu: Apu,
     cart: Cartridge,
     pads: [u8; 4],
-    /// Controller shift registers for $4016/$4017; bit 0 is the next bit read.
+    /// Next D0 bit at bit 0, Famicom expansion D1 at bit 16 (two 16-bit lanes).
     shift: [u32; 2],
     strobe: bool,
     four_score: bool,
@@ -52,6 +52,8 @@ pub struct Bus {
     fast_forward: bool,
     /// `cart.has_expansion_audio()`, cached: fixed for the cartridge's lifetime.
     has_ext: bool,
+    /// Fixed ROM wiring; only the connection switch and shift registers change.
+    famicom_adapter: bool,
     /// Host setting: hardware 8-sprites-per-line limit (render-only, not in the snapshot).
     sprite_limit: bool,
 }
@@ -76,7 +78,7 @@ impl Bus {
                 pads: [0; 4],
                 shift: [0; 2],
                 strobe: false,
-                four_score: false,
+                four_score: info.four_score,
                 open_bus: 0,
                 cycles: 0,
                 master_acc: 0,
@@ -91,6 +93,7 @@ impl Bus {
             audio: AudioOut::new(region, 48_000.0),
             fast_forward: false,
             has_ext,
+            famicom_adapter: info.famicom_adapter,
             sprite_limit: true,
         })
     }
@@ -117,7 +120,10 @@ impl Bus {
     }
 
     pub fn set_four_score(&mut self, on: bool) {
-        self.s.four_score = on;
+        if self.s.four_score != on {
+            self.s.four_score = on;
+            self.latch_pads();
+        }
     }
 
     pub fn four_score(&self) -> bool {
@@ -189,7 +195,7 @@ impl Bus {
             0x0000..=0x1FFF => s.ram[(addr & 0x7FF) as usize],
             0x2000..=0x3FFF => s.ppu.peek_register(addr),
             0x4015 => s.apu.peek_status() | (s.open_bus & 0x20),
-            0x4016 | 0x4017 => (s.open_bus & 0xE0) | self.port_bit((addr & 1) as usize),
+            0x4016 | 0x4017 => s.port_bits((addr & 1) as usize, self.famicom_adapter),
             0x4020..=0xFFFF => s.cart.cpu_peek(addr).unwrap_or(s.open_bus),
             _ => s.open_bus,
         }
@@ -198,21 +204,15 @@ impl Bus {
     fn latch_pads(&mut self) {
         let s = &mut self.s;
         let p = s.pads.map(u32::from);
-        if s.four_score {
+        if s.four_score && self.famicom_adapter {
+            s.shift[0] = p[0] | p[2] << 16 | 0xFF00_FF00;
+            s.shift[1] = p[1] | p[3] << 16 | 0xFF00_FF00;
+        } else if s.four_score {
             s.shift[0] = p[0] | p[2] << 8 | FOUR_SCORE_SIG[0] << 16 | 0xFF00_0000;
             s.shift[1] = p[1] | p[3] << 8 | FOUR_SCORE_SIG[1] << 16 | 0xFF00_0000;
         } else {
             s.shift[0] = p[0] | 0xFFFF_FF00;
             s.shift[1] = p[1] | 0xFFFF_FF00;
-        }
-    }
-
-    #[inline]
-    fn port_bit(&self, port: usize) -> u8 {
-        if self.s.strobe {
-            self.s.pads[port] & 1
-        } else {
-            (self.s.shift[port] & 1) as u8
         }
     }
 
@@ -284,14 +284,16 @@ impl Bus {
             0x4015 => s.apu.read_status() | (s.open_bus & 0x20),
             0x4016 | 0x4017 => {
                 let port = (addr & 1) as usize;
-                let bit = if s.strobe {
-                    s.pads[port] & 1
-                } else {
-                    let b = (s.shift[port] & 1) as u8;
-                    s.shift[port] = s.shift[port] >> 1 | 0x8000_0000;
-                    b
-                };
-                (s.open_bus & 0xE0) | bit
+                let bits = s.port_bits(port, self.famicom_adapter);
+                if !s.strobe {
+                    let fill = if self.famicom_adapter && s.four_score {
+                        0x8000_8000
+                    } else {
+                        0x8000_0000
+                    };
+                    s.shift[port] = s.shift[port] >> 1 | fill;
+                }
+                bits
             }
             0x4020..=0xFFFF => s.cart.cpu_read(addr).unwrap_or(s.open_bus),
             _ => s.open_bus,
@@ -316,6 +318,19 @@ impl Bus {
             self.s.ppu.oam_dma_write(v);
         }
         self.s.in_oam_dma = false;
+    }
+}
+
+impl BusState {
+    /// Strobe high continuously reloads the latches; only a CPU read with strobe
+    /// low clocks them. A debugger peek observes the same wires without clocking.
+    fn port_bits(&self, port: usize, famicom_adapter: bool) -> u8 {
+        let shift = self.shift[port];
+        let mut bits = (self.open_bus & 0xE0) | (shift as u8 & 1);
+        if famicom_adapter && self.four_score {
+            bits |= (shift >> 15) as u8 & 2;
+        }
+        bits
     }
 }
 

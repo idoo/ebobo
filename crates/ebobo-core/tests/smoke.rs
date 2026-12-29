@@ -128,7 +128,7 @@ fn determinism_and_rollback() {
 }
 
 /// NROM-128 with CHR RAM: strobes $4016, then reads $4016 and $4017 24 times each,
-/// storing bit 0 at $0300,X and $0320,X.
+/// storing D0 and D1 at $0300,X and $0320,X.
 fn four_score_rom() -> Vec<u8> {
     let mut rom = vec![b'N', b'E', b'S', 0x1A, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut prg = vec![0xEAu8; 0x4000];
@@ -137,8 +137,8 @@ fn four_score_rom() -> Vec<u8> {
         0xA9, 0x01, 0x8D, 0x16, 0x40, // LDA #1; STA $4016
         0xA9, 0x00, 0x8D, 0x16, 0x40, // LDA #0; STA $4016
         0xA2, 0x00,                   // LDX #0
-        0xAD, 0x16, 0x40, 0x29, 0x01, 0x9D, 0x00, 0x03, // loop: LDA $4016; AND #1; STA $0300,X
-        0xAD, 0x17, 0x40, 0x29, 0x01, 0x9D, 0x20, 0x03, // LDA $4017; AND #1; STA $0320,X
+        0xAD, 0x16, 0x40, 0x29, 0x03, 0x9D, 0x00, 0x03, // loop: LDA $4016; AND #3; STA $0300,X
+        0xAD, 0x17, 0x40, 0x29, 0x03, 0x9D, 0x20, 0x03, // LDA $4017; AND #3; STA $0320,X
         0xE8, 0xE0, 0x18, 0xD0, 0xEB, // INX; CPX #24; BNE loop
         0x4C, 0x21, 0x80,             // JMP *
         0x40,                         // RTI
@@ -163,6 +163,83 @@ fn four_score_sequence() {
     // nesdev Four Score: signature reads 0,0,0,1,0,0,0,0 ($4016) / 0,0,1,0,0,0,0,0 ($4017).
     assert_eq!(bits(0x0300), expect(pads[0], pads[2], 0x08), "$4016");
     assert_eq!(bits(0x0320), expect(pads[1], pads[3], 0x04), "$4017");
+}
+
+#[test]
+fn famicom_adapter_parallel_reads_and_replay() {
+    let mut rom = four_score_rom();
+    rom[7] = 0x08;
+    rom[15] = 0xC3; // reserved bits do not change the device
+    let mut nes = Nes::new(&rom, None).unwrap();
+    assert!(nes.info().four_score && nes.four_score());
+    let pads = [0xA5, 0x3C, 0xCA, 0x53];
+    for _ in 0..2 {
+        nes.step_instruction([0; 4]);
+    }
+    nes.step_instruction(pads); // strobe high, live A buttons
+    assert_eq!(nes.peek(0x4016) & 3, 1);
+    assert_eq!(nes.peek(0x4017) & 3, 2);
+    for _ in 0..3 {
+        nes.step_instruction(pads);
+    }
+    // Only port 1 has been clocked. Reapplying a lobby setting must not relatch.
+    nes.set_four_score(true);
+    assert_eq!(nes.peek(0x4016) & 3, 2);
+    assert_eq!(nes.peek(0x4017) & 3, 2);
+    let snap = nes.snapshot();
+    let save = nes.save_state();
+    nes.run_frame([0; 4]);
+    for (port, base) in [0x0300, 0x0320].into_iter().enumerate() {
+        for i in 0..24 {
+            let expected = if i < 8 {
+                ((pads[port] >> i) & 1) | (((pads[port + 2] >> i) & 1) << 1)
+            } else {
+                3 // both serial lines idle high, no Four Score signature
+            };
+            assert_eq!(nes.peek(base + i), expected, "port {port}, bit {i}");
+        }
+    }
+    let hash = nes.state_hash();
+    nes.set_four_score(false);
+    nes.restore(&snap);
+    nes.run_frame([0; 4]);
+    assert_eq!(nes.state_hash(), hash);
+    nes.set_four_score(false);
+    nes.load_state(&save).unwrap();
+    nes.set_four_score(true);
+    nes.run_frame([0; 4]);
+    assert_eq!(nes.state_hash(), hash);
+
+    rom[15] = 2;
+    let mut other = Nes::new(&rom, None).unwrap();
+    assert!(other.four_score());
+    assert_eq!(other.load_state(&save), Err(ebobo_core::StateError::WrongRom));
+}
+
+#[test]
+fn famicom_adapter_toggle_uses_header_only_for_nes2() {
+    let mut rom = four_score_rom();
+    rom[15] = 3;
+    let mut legacy = Nes::new(&rom, None).unwrap();
+    assert!(!legacy.four_score());
+    legacy.set_four_score(true);
+    let pads = [0, 0, 1, 1];
+    legacy.run_frame(pads);
+    assert_eq!(legacy.peek(0x0300), 0);
+    assert_eq!(legacy.peek(0x0308), 1);
+    assert_eq!(legacy.peek(0x0313), 1);
+
+    rom[7] = 8;
+    let mut nes = Nes::new(&rom, None).unwrap();
+    nes.set_four_score(false);
+    nes.run_frame(pads);
+    assert_eq!(nes.peek(0x0300), 0);
+    assert_eq!(nes.peek(0x0309), 1);
+    nes.set_four_score(true);
+    nes.reset();
+    nes.run_frame(pads);
+    assert_eq!(nes.peek(0x0300), 2);
+    assert_eq!(nes.peek(0x0320), 2);
 }
 
 #[test]

@@ -373,7 +373,10 @@ impl Md {
         }
         let state: State = state_options().deserialize(&bytes[STATE_HEADER_LEN..]).map_err(|_| StateError::Corrupt)?;
         // The memory maps index these without checks.
-        if state.ram.len() != self.m.s.ram.len() || state.zram.len() != self.m.s.zram.len() {
+        if state.ram.len() != self.m.s.ram.len()
+            || state.zram.len() != self.m.s.zram.len()
+            || !self.m.cart.accepts(&state.cart)
+        {
             return Err(StateError::Corrupt);
         }
         self.m.s = state;
@@ -569,6 +572,53 @@ mod tests {
         run(&mut md1, 2);
         run(&mut md2, 2);
         assert_eq!(md2.state_hash(), md1.state_hash());
+    }
+
+    #[test]
+    fn eeprom_rollback_restores_pending_page_and_partial_byte() {
+        let mut image = rom();
+        image[0x180..0x18E].copy_from_slice(b"GM T-12046 -00");
+        let mut md = Md::new(&image, None).unwrap();
+        let pin = |md: &mut Md, value| md.m.cart.write8(&mut md.m.s.cart, 0x20_0001, value);
+        let bits = |md: &mut Md, value: u8, count| {
+            for shift in (0..count).rev() {
+                let bit = (value >> shift) & 1;
+                for level in [bit, bit | 2, bit] {
+                    pin(md, level);
+                }
+            }
+        };
+        let initial = md.state_hash();
+        pin(&mut md, 2);
+        pin(&mut md, 0);
+        for byte in [0x40, 0xAB] {
+            bits(&mut md, byte, 8);
+            bits(&mut md, 1, 1);
+        }
+        bits(&mut md, 0xC, 4);
+        let snapshot = md.snapshot();
+        let saved = md.encode_state(&snapshot);
+        let partial = md.state_hash();
+        assert_ne!(initial, partial);
+        assert_eq!(md.battery_ram().unwrap()[0x20], 0xFF);
+        let finish = |md: &mut Md, nibble| {
+            bits(md, nibble, 4);
+            bits(md, 1, 1);
+            for level in [0, 2, 3] {
+                pin(md, level);
+            }
+        };
+        finish(&mut md, 0xD);
+        assert_eq!(&md.battery_ram().unwrap()[0x20..0x22], &[0xAB, 0xCD]);
+        let complete = md.state_hash();
+        md.restore(&snapshot);
+        assert_eq!(md.state_hash(), partial);
+        finish(&mut md, 0);
+        assert_eq!(md.battery_ram().unwrap()[0x21], 0xC0);
+        md.load_state(&saved).unwrap();
+        assert_eq!(md.state_hash(), partial);
+        finish(&mut md, 0xD);
+        assert_eq!(md.state_hash(), complete);
     }
 
     #[test]

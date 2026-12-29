@@ -2,10 +2,13 @@
 //! game). Owner: app slice.
 
 mod cli;
+pub(crate) mod invite;
 mod logic;
 mod moment;
 mod netsave;
+pub(crate) mod party;
 mod png;
+mod replay;
 mod rewind;
 pub(crate) mod slots;
 mod steam_input;
@@ -34,7 +37,7 @@ use crate::enhance::{Enhancer, Mode};
 use crate::i18n::Lang;
 use crate::input::{Input, InputFrame, PadEvent, PadInfo, PointerEvent};
 use crate::library::{self, Library, RomEntry};
-use crate::ui::{GameView, OpenFailure, Text, Ui, UiAction, UiCtx};
+use crate::ui::{GameView, OpenFailure, Text, Ui, UiAction, UiCtx, WatchState};
 use crate::video::{Frame, GameFrame, PictureRef, Pictures, Video};
 
 use cli::{Parsed, ResumeFrom, ScriptKey, Start};
@@ -58,8 +61,32 @@ const CURSOR_IDLE: Duration = Duration::from_secs(2);
 /// The "Deck buttons type keys" hint stays this long.
 const KEYS_HINT_SECS: f32 = 8.0;
 
+/// Audio filters and output buffers are outside snapshots. Keep speculative
+/// execution on its own machine, built lazily from the bytes already loaded.
+enum RunAhead {
+    Cold(Vec<u8>),
+    Ready(Console),
+}
+
+impl RunAhead {
+    fn predict(&mut self, live: &Console, pads: [u16; 4], sprite_limit: bool) {
+        if let Self::Cold(rom) = self {
+            *self = Self::Ready(Console::new(rom, Some(live.region())).expect("already loaded solo ROM"));
+        }
+        let Self::Ready(preview) = self else { unreachable!() };
+        preview.restore(&live.snapshot());
+        if let Some(nes) = preview.as_nes_mut() {
+            nes.set_sprite_limit(sprite_limit);
+        }
+        preview.run_frame(pads);
+        preview.clear_audio();
+    }
+}
+
 struct Solo {
     console: Console,
+    run_ahead: RunAhead,
+    show_prediction: bool,
     name: String,
     /// Battery file and the bytes last written (or loaded).
     save_path: Option<PathBuf>,
@@ -87,6 +114,13 @@ struct Solo {
 }
 
 impl Solo {
+    fn picture(&self) -> &Console {
+        match &self.run_ahead {
+            RunAhead::Ready(preview) if self.show_prediction => preview,
+            _ => &self.console,
+        }
+    }
+
     fn slot_path(&self, slot: u8) -> PathBuf {
         slots::path(&config::data_dir().join("states"), &self.name, self.console.crc32(), slot)
     }
@@ -104,6 +138,7 @@ struct Net {
     idle: Vec<usize>,
     /// Who may save and load in this game (the room's setting).
     saves: SavePolicy,
+    company_id: u32,
     names: Vec<String>,
     rom_name: String,
     /// Interrupted peers and when they will be dropped.
@@ -120,11 +155,45 @@ struct Net {
     script: Vec<(u64, ScriptKey)>,
     script_at: usize,
     stats: NetStats,
+    latency: logic::InputLatency,
     frame: u32,
     /// Frames actually advanced this session (for `ebobo: frame N hash H` lines).
     advanced: u64,
     /// Last time `advance` produced a frame (session start until the first one).
     last_advance: Instant,
+}
+
+/// Spectators stay in the lobby transport. No console, save, input seat or audio
+/// stream is created until the host actually admits the viewer to the game.
+#[derive(Default)]
+struct Viewer {
+    picture: Option<(Instant, usize, usize)>,
+    free: bool,
+}
+
+impl Viewer {
+    fn receive(&mut self, frame: ebobo_net::WatchFrame, rgba: &mut Vec<u8>, now: Instant) {
+        rgba.resize(frame.width * frame.height * 4, 255);
+        for (src, dst) in frame.rgb.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+            dst[..3].copy_from_slice(src);
+            dst[3] = 255;
+        }
+        self.picture = Some((now, frame.width, frame.height));
+        self.free = frame.free;
+    }
+
+    fn status(&mut self, now: Instant, requested: bool) -> WatchState {
+        if self.picture.is_none_or(|(at, _, _)| now.duration_since(at) >= Duration::from_secs(3)) {
+            self.picture = None;
+            WatchState::Waiting
+        } else if requested {
+            WatchState::Requesting
+        } else if !self.free {
+            WatchState::Full
+        } else {
+            WatchState::Available
+        }
+    }
 }
 
 enum State {
@@ -144,6 +213,7 @@ struct App {
     fresh: bool,
     audio: Option<Audio>,
     audio_paused: bool,
+    replay: replay::Replay,
     library: Library,
     entries: Vec<RomEntry>,
     /// `Library::generation` of `entries`; re-cloned only when it changes.
@@ -160,6 +230,9 @@ struct App {
     config_saved: Config,
     state: State,
     lobby_status: Option<LobbyStatus>,
+    viewer: Option<Viewer>,
+    /// The invite overrides the configured server only for the life of this room.
+    room_server: Option<String>,
     /// Interleaved stereo drained from the console this tick.
     samples: Vec<f32>,
     /// Reusable buffer for [`Console::drain_audio`].
@@ -183,6 +256,8 @@ struct App {
     /// Host: the game went back to the room for a newcomer, so it starts again by itself as
     /// soon as the room can start.
     auto_continue: bool,
+    /// Never loop on a deterministic mismatch after a resync.
+    last_resync: Option<Instant>,
     /// This device played the game the room came back from (cleared when the room is left):
     /// when the game goes on, its players keep their seats and are not told the menu key again.
     played_before: bool,
@@ -323,6 +398,8 @@ impl App {
         let mut config = config_saved.clone();
         cli.apply(&mut config);
 
+        #[cfg(target_os = "macos")]
+        invite::mac::install();
         let sdl = sdl2::init()?;
         // Input sets the controller hints; it must open the game-controller subsystem first.
         let input = Input::new(&sdl)?;
@@ -365,6 +442,7 @@ impl App {
             fresh: !logic::keeps_moment(cli.fresh, matches!(cli.start, Start::Solo(_)), cli.exit_after.is_some()),
             audio,
             audio_paused: false,
+            replay: replay::Replay::default(),
             entries_gen: library.generation(),
             entries: library.entries(),
             library,
@@ -377,6 +455,8 @@ impl App {
             config_saved,
             state: State::Menu,
             lobby_status: None,
+            viewer: None,
+            room_server: None,
             samples: Vec::with_capacity(4096),
             scratch: Vec::with_capacity(2048),
             frame: Vec::new(),
@@ -389,6 +469,7 @@ impl App {
             autostart: cli.autostart,
             room_printed: false,
             auto_continue: false,
+            last_resync: None,
             played_before: false,
             net_check: None,
             updater,
@@ -441,7 +522,7 @@ impl App {
                     self.host(entry, true);
                 }
             }
-            Start::Join(code) => self.start_lobby(LobbyMode::JoinRoom { code }),
+            Start::Join(invite) => self.join_room(invite, false),
             Start::Connect(addr) => self.start_lobby(LobbyMode::JoinDirect { addr }),
         }
     }
@@ -471,6 +552,7 @@ impl App {
 
     fn tick(&mut self, dt: Duration) {
         let video = &self.video;
+        let sampled = Instant::now();
         let frame = self.input.poll(&mut self.pump, dt, |pos| video.to_canvas(pos));
         // Finished box art: every tick draws the whole frame, so a new picture shows by itself.
         self.ui.art_mut().set_online(self.config.online_art);
@@ -530,7 +612,18 @@ impl App {
         if frame.fullscreen {
             self.toggle_fullscreen();
         }
-        if let Some(path) = &frame.dropped_file {
+        let url = frame.dropped_url.as_deref();
+        #[cfg(target_os = "macos")]
+        let mac_url = invite::mac::take();
+        #[cfg(target_os = "macos")]
+        let url = mac_url.as_deref().or(url);
+        if let Some(url) = url {
+            if let Some(invite) = invite::parse(url) {
+                self.join_room(invite, false);
+            } else {
+                self.ui.toast(self.ui.text(Text::BadInvite));
+            }
+        } else if let Some(path) = &frame.dropped_file {
             if matches!(self.state, State::Menu | State::Solo(_)) {
                 match self.library.add_file(path) {
                     Ok(entry) => {
@@ -549,9 +642,13 @@ impl App {
 
         // Menu toggle over a running game. A tap or a click on the game opens it too: in Game
         // Mode gamescope turns the Deck's touchscreen into mouse clicks.
-        let mut menu_opened = false;
+        let previewing = self.replay.is_playing();
+        if previewing && (frame.menu || frame.nav.back || frame.nav.confirm || frame.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_)))) {
+            self.replay.stop();
+        }
+        let mut menu_opened = previewing;
         let tapped = !self.ui.is_visible() && frame.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_)));
-        if self.in_game() && (frame.menu || tapped) {
+        if !previewing && self.in_game() && (frame.menu || tapped) {
             if !self.ui.is_visible() {
                 self.ui.show_pause();
                 menu_opened = true;
@@ -559,7 +656,7 @@ impl App {
                 self.ui.hide();
             }
         }
-        if self.in_game() {
+        if !previewing && self.in_game() {
             // Solo: the current slot. Netplay: for everyone, F7 without asking.
             if frame.save_state {
                 self.perform(UiAction::SaveState);
@@ -572,13 +669,11 @@ impl App {
             self.screenshot();
         }
         if frame.copy {
-            if let Some(code) = self.lobby_status.as_ref().and_then(|l| l.code.as_deref()) {
-                self.input.copy_text(code);
-                self.ui.toast(self.ui.text(Text::CodeCopied));
-            }
+            self.perform(UiAction::CopyInvite);
         }
 
         self.poll_lobby();
+        self.ui.lobby_pad_test(self.input.pad_test());
 
         if self.ui.is_visible() && !menu_opened {
             let notice = self.net_notice();
@@ -598,12 +693,29 @@ impl App {
             }
         }
 
-        self.advance(&frame);
+        self.samples.clear();
+        self.advance(&frame, sampled);
         self.update_battery(false);
         if matches!(&self.state, State::Solo(s) if !s.rewinding && s.moment_at.elapsed() >= MOMENT_EVERY) {
             self.save_moment();
         }
         self.compose(&frame);
+        if let Some(result) = self.replay.poll() {
+            match result {
+                Ok(path) => self.ui.toast(&format_text(self.ui.text(Text::ClipSaved), &config::tilde(&path), 0)),
+                Err(err) => self.ui.error(&err),
+            }
+        }
+        let capture = !self.replay.is_playing() && match &self.state {
+            State::Solo(s) => !self.ui.is_visible() && !self.away && !s.rewinding,
+            State::Net(_) => true,
+            _ => false,
+        };
+        if let Some((w, h)) = self.frame_size.filter(|_| capture) {
+            self.replay.capture(&self.frame, w, h, &self.samples);
+        } else {
+            self.replay.pause();
+        }
         if frame.mouse_moved {
             self.mouse_at = Some(Instant::now());
         }
@@ -611,9 +723,18 @@ impl App {
         let playing = self.in_game() && !self.ui.is_visible();
         self.video.set_cursor_visible(!playing && self.mouse_at.is_some_and(|t| t.elapsed() < CURSOR_IDLE));
         let pictures = ArtPictures(self.ui.art());
-        let game = shown_game(&mut self.enhancer, self.config.enhance, &self.frame, &self.layers, self.frame_size);
+        let game = if let Some((rgba, w, h)) = self.replay.preview() {
+            self.canvas.clear_transparent();
+            Some(GameFrame { rgba, w, h, scale: 1 })
+        } else {
+            shown_game(&mut self.enhancer, self.config.enhance, &self.frame, &self.layers, self.frame_size)
+        };
         if let Err(err) = self.video.present_frame(&Frame { game, ui: &self.canvas, pictures: &pictures }) {
             eprintln!("ebobo: present: {err}");
+        } else if let State::Net(n) = &mut self.state {
+            if !self.replay.is_playing() && !self.ui.is_visible() {
+                n.latency.presented(n.advanced, Instant::now());
+            }
         }
         self.update_title();
     }
@@ -696,6 +817,11 @@ impl App {
             return;
         };
         let status = lobby.status();
+        if !status.is_host && self.lobby_status.as_ref().is_some_and(|s| s.is_host) {
+            self.host_resume.clear();
+            self.ui.set_resume_options(Vec::new(), None);
+            self.ui.show_lobby();
+        }
         if !self.room_printed && status.is_host {
             if let Some(code) = &status.code {
                 println!("ebobo: room {code}");
@@ -742,6 +868,25 @@ impl App {
             self.net_error(&err);
             return;
         }
+        if !status.is_host && status.rom_name.is_none() && lobby.spectators.watching() {
+            let now = Instant::now();
+            let viewer = self.viewer.get_or_insert_with(Viewer::default);
+            if let Some(frame) = lobby.spectators.take_frame() {
+                viewer.receive(frame, &mut self.frame, now);
+                // A stream has no layer map; never apply enhancement from the last local game.
+                self.layers.clear();
+            }
+            let state = if lobby.spectators.waiting() {
+                // A regroup can return spectators to the room before the last picture expires.
+                viewer.picture = None;
+                WatchState::Lobby
+            } else {
+                viewer.status(now, lobby.spectators.requested())
+            };
+            self.ui.show_watch(state);
+        } else if self.viewer.take().is_some() {
+            self.ui.show_lobby();
+        }
         // A host stays in the lobby when a guest cannot play; it is told why (and an update
         // check starts when the versions differ).
         if status.is_host {
@@ -765,11 +910,32 @@ impl App {
             UiAction::PlaySolo(entry) => self.start_solo(entry),
             UiAction::HostRoom(entry) => self.host(entry, false),
             UiAction::HostDirect(entry) => self.host(entry, true),
-            UiAction::JoinRoom(code) => self.start_lobby(LobbyMode::JoinRoom { code }),
+            UiAction::ChangeGame(entry) => self.change_game(entry),
+            UiAction::SelectCompany(id) => self.select_company(id),
+            UiAction::TransferHost(peer) => {
+                if let State::Lobby(lobby) = &self.state {
+                    lobby.transfer_host(peer);
+                }
+            }
+            UiAction::JoinRoom(invite) => self.join_room(invite, false),
+            UiAction::WatchRoom(invite) => self.join_room(invite, true),
+            UiAction::RequestSeat => {
+                if let State::Lobby(lobby) = &self.state {
+                    lobby.spectators.request_seat();
+                    self.ui.show_watch(WatchState::Requesting);
+                }
+            }
             UiAction::JoinDirect(addr) => {
                 self.config.last_join_addr = addr.clone();
                 self.persist();
                 self.start_lobby(LobbyMode::JoinDirect { addr });
+            }
+            UiAction::CopyInvite => {
+                if let Some(code) = self.lobby_status.as_ref().and_then(|l| l.code.as_deref()) {
+                    let server = self.room_server.as_deref().unwrap_or(&self.config.server);
+                    let copied = invite::link(code, server).is_some_and(|link| self.input.copy_text(&link));
+                    self.ui.toast(self.ui.text(if copied { Text::LinkCopied } else { Text::CopyFailed }));
+                }
             }
             UiAction::StartLobbyGame => {
                 if let State::Lobby(lobby) = &self.state {
@@ -788,7 +954,29 @@ impl App {
                 }
             }
             UiAction::Resume => self.ui.hide(),
-            UiAction::BackToRoom => self.regroup(false),
+            UiAction::BackToRoom => self.regroup(false, None),
+            UiAction::PlayClip => {
+                if !self.replay.play() {
+                    self.ui.toast(self.ui.text(Text::NoClip));
+                }
+            }
+            UiAction::SaveClip => {
+                if let Err(err) = self.replay.save(config::pictures_dir()) {
+                    self.ui.error(&err);
+                } else {
+                    self.ui.toast(self.ui.text(Text::SavingClip));
+                }
+            }
+            UiAction::RewindAll => {
+                let State::Net(n) = &self.state else { return };
+                if n.me != n.session.host_id() { return; }
+                let Some(snapshot) = n.session.rewind_state() else {
+                    self.ui.toast(self.ui.text(Text::WaitForRewind));
+                    return;
+                };
+                let bytes = n.console.encode_state(snapshot);
+                self.regroup(true, Some(bytes));
+            }
             UiAction::Reset => {
                 match &mut self.state {
                     State::Solo(s) => {
@@ -970,7 +1158,7 @@ impl App {
 
     fn start_solo(&mut self, entry: RomEntry) {
         self.end_game();
-        let rom = match library::load_rom_file(&entry.path) {
+        let rom = match entry.load() {
             Ok(rom) => rom,
             Err(err) => return self.fail(&self.ui.open_failure(&entry.name, OpenFailure::File(&err))),
         };
@@ -1006,6 +1194,8 @@ impl App {
         let snapshot_bytes = console.encode_state(&console.snapshot()).len();
         let mut solo = Solo {
             console,
+            run_ahead: RunAhead::Cold(rom),
+            show_prediction: false,
             name: entry.name,
             save_path,
             saved_ram,
@@ -1052,47 +1242,104 @@ impl App {
     }
 
     fn host(&mut self, entry: RomEntry, direct: bool) {
-        let rom = match library::load_rom_file(&entry.path) {
+        let rom = match entry.load() {
             Ok(rom) => rom,
             Err(err) => return self.fail(&self.ui.open_failure(&entry.name, OpenFailure::File(&err))),
         };
-        let rom_name = entry.name;
-        // What this game can continue from; a scratch machine of the header region (the one
-        // the lobby announces) checks that each file loads.
-        let options = match Console::new(&rom, None) {
-            Ok(mut scratch) => netsave::candidates(&netsave::dir(), &mut scratch),
-            Err(_) => Vec::new(),
+        let region = logic::region_hint(&entry.name, entry.region);
+        let mut scratch = match Console::new(&rom, region) {
+            Ok(console) => console,
+            Err(err) => return self.fail(&self.ui.open_failure(&entry.name, OpenFailure::Console(&err))),
         };
-        let pick = netsave::pick(&options, self.resume_from);
-        self.start_lobby(if direct {
+        let rom_name = entry.name;
+        let mode = if direct {
             LobbyMode::HostDirect { port: self.config.direct_port, rom, rom_name }
         } else {
             LobbyMode::HostRoom { rom, rom_name }
-        });
+        };
+        self.start_lobby_on(mode, None, region, false);
+        if let State::Lobby(lobby) = &self.state {
+            lobby.set_saves(SavePolicy::parse(Some(&self.config.online_saves)));
+        }
+        self.offer_saves(&mut scratch, 0);
+    }
+
+    fn change_game(&mut self, entry: RomEntry) {
+        let State::Lobby(lobby) = &self.state else { return };
+        let Some(status) = self.lobby_status.as_ref().filter(|s| s.is_host && s.stage == Stage::Lobby) else { return };
+        let rom = match entry.load() {
+            Ok(rom) => rom,
+            Err(err) => return self.ui.error(&self.ui.open_failure(&entry.name, OpenFailure::File(&err))),
+        };
+        let region = logic::region_hint(&entry.name, entry.region);
+        let mut scratch = match Console::new(&rom, region) {
+            Ok(console) => console,
+            Err(err) => return self.ui.error(&self.ui.open_failure(&entry.name, OpenFailure::Console(&err))),
+        };
+        lobby.change_game(rom, entry.name, region);
+        self.auto_continue = false;
+        self.offer_saves(&mut scratch, status.company_id);
+        self.ui.show_lobby();
+    }
+
+    fn select_company(&mut self, id: u32) {
+        let State::Lobby(lobby) = &self.state else { return };
+        let Some(status) = self.lobby_status.as_ref().filter(|s| s.is_host && s.stage == Stage::Lobby) else { return };
+        if status.regrouped || status.company_id == id {
+            return;
+        }
+        let Some((rom, region)) = &status.host_game else { return };
+        let mut scratch = match Console::new(rom, Some(*region)) {
+            Ok(console) => console,
+            Err(err) => return self.ui.error(&self.ui.open_failure(status.rom_name.as_deref().unwrap_or_default(), OpenFailure::Console(&err))),
+        };
+        lobby.set_company_id(id);
+        self.auto_continue = false;
+        self.offer_saves(&mut scratch, id);
+    }
+
+    fn offer_saves(&mut self, scratch: &mut Console, company_id: u32) {
+        let options = netsave::candidates(&netsave::dir(company_id), scratch);
+        let pick = netsave::pick(&options, self.resume_from);
         if let State::Lobby(lobby) = &self.state {
             lobby.set_resume(pick.map(|i| options[i].clone()));
-            lobby.set_saves(SavePolicy::parse(Some(&self.config.online_saves)));
         }
         let infos = options.iter().map(|r| ResumeInfo { kind: r.kind, saved_at: r.saved_at }).collect();
         self.ui.set_resume_options(infos, pick);
         self.host_resume = options;
     }
 
+    fn join_room(&mut self, invite: invite::Invite, watch: bool) {
+        if !matches!(self.state, State::Menu) {
+            self.ui.toast(self.ui.text(Text::InviteBusy));
+            return;
+        }
+        self.start_lobby_on(LobbyMode::JoinRoom { code: invite.code }, invite.server, None, watch);
+    }
+
     fn start_lobby(&mut self, mode: LobbyMode) {
+        self.start_lobby_on(mode, None, None, false);
+    }
+
+    fn start_lobby_on(&mut self, mode: LobbyMode, server: Option<String>, region: Option<ebobo_console::Region>, watch: bool) {
+        self.last_resync = None;
         self.end_game();
+        self.room_server = server;
         self.host_resume = Vec::new();
         self.ui.set_resume_options(Vec::new(), None);
         let lib = self.library.clone();
-        let lobby = Lobby::start(LobbyConfig {
-            server: self.config.server.clone(),
+        let cfg = LobbyConfig {
+            server: self.room_server.as_ref().unwrap_or(&self.config.server).clone(),
             nickname: self.config.nickname.clone(),
             mode,
+            region,
             force_relay: self.config.force_relay,
             input_delay: self.config.input_delay,
             rom_lookup: Box::new(move |crc| {
-                lib.find_crc(crc).and_then(|e| library::load_rom_file(&e.path).ok())
+                lib.find_crc(crc).and_then(|e| e.load().ok())
             }),
-        });
+        };
+        let lobby = if watch { Lobby::start_watching(cfg) } else { Lobby::start(cfg) };
         // More than one player at this device: the host seats them, a guest asks the host.
         if self.seats_here != 1 {
             lobby.set_seats(self.seats_here);
@@ -1106,6 +1353,7 @@ impl App {
     /// `lobby` is the room it starts from; when the game cannot start, the room is left.
     /// `regrouped`: the room came back from this very game, which now goes on.
     fn start_net(&mut self, start: GameStart, lobby: Lobby, regrouped: bool) {
+        self.viewer = None;
         let resume = start.resume.map(|r| r.kind);
         self.auto_continue = false;
         let played_before = std::mem::take(&mut self.played_before);
@@ -1120,8 +1368,7 @@ impl App {
                 return self.net_error(&NetError::BadRom(err.to_string()));
             }
         };
-        // PeerId(0) is the host, who already has the file.
-        if start.me != PeerId(0) {
+        if start.me != start.link.host_id() {
             self.keep_received_rom(&start.rom_name, console.crc32(), &start.rom);
         }
         console.set_multitap(start.four_score);
@@ -1177,12 +1424,14 @@ impl App {
         self.state = State::Net(Box::new(Net {
             console,
             stats: session.stats(),
+            latency: Default::default(),
             session,
             lobby,
             me: start.me,
             slots: start.slots,
             idle: start.idle,
             saves: start.saves,
+            company_id: start.company_id,
             names: start.names,
             rom_name: start.rom_name,
             interrupted: Vec::new(),
@@ -1207,6 +1456,7 @@ impl App {
     /// A game starts (solo, hosted or joined): the shelf notes it as played now and the pads
     /// carry that system's buttons.
     fn game_started(&mut self, system: System, crc32: u32) {
+        self.replay.reset();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         self.ui.shelf_mut().played(Key { system, crc32 }, now);
         self.input.set_system(system);
@@ -1232,6 +1482,7 @@ impl App {
     /// Leaves whatever runs (battery written, online game kept as the last moment, BYE sent,
     /// the room left) and goes to the no-game state.
     fn end_game(&mut self) {
+        self.replay.stop();
         self.save_moment();
         self.update_battery(true);
         match std::mem::replace(&mut self.state, State::Menu) {
@@ -1245,6 +1496,8 @@ impl App {
             State::Solo(_) | State::Menu => {}
         }
         self.lobby_status = None;
+        self.viewer = None;
+        self.room_server = None;
         self.auto_continue = false;
         self.played_before = false;
         if let Some(audio) = &mut self.audio {
@@ -1256,17 +1509,19 @@ impl App {
     /// the host chose "Back to the room"). The host hands the room the game's current state
     /// to continue from, and keeps it as the last moment too, so nothing is lost if the room
     /// falls apart. `auto`: the host starts the game again by itself once the room can start.
-    fn regroup(&mut self, auto: bool) {
+    fn regroup(&mut self, auto: bool, checkpoint: Option<Vec<u8>>) {
+        self.replay.stop();
         if !matches!(self.state, State::Net(_)) {
             return;
         }
         let State::Net(net) = std::mem::replace(&mut self.state, State::Menu) else { return };
-        let Net { console, session, lobby, me, mut gone, interrupted, saves, .. } = *net;
+        let Net { console, session, lobby, me, mut gone, interrupted, saves, company_id, .. } = *net;
+        let host = session.host_id();
         let mut link = session.into_link();
         // The host does not wait in the room for a player who has stopped answering (a crash,
         // a dead connection): the room would stay closed to the game until the server gives
         // that player up. Its seat is kept free, and it gets it back when it joins again.
-        if me == PeerId(0) {
+        if me == host {
             for (peer, _) in interrupted {
                 link.forget(peer);
                 if !gone.contains(&peer) {
@@ -1274,10 +1529,11 @@ impl App {
                 }
             }
         }
-        let resume = (me == PeerId(0)).then(|| {
-            let state = console.save_state();
+        let restoring = checkpoint.is_some();
+        let resume = (me == host).then(|| {
+            let state = checkpoint.unwrap_or_else(|| console.save_state());
             if saves != SavePolicy::Off {
-                let dir = netsave::dir();
+                let dir = netsave::dir(company_id);
                 match netsave::write(&dir, console.crc32(), ResumeKind::Last, &state) {
                     Ok(()) => println!("ebobo: last moment on regroup sha {}", netsave::sha16(&state)),
                     Err(err) => eprintln!("ebobo: cannot write {}: {err}", netsave::path(&dir, console.crc32(), ResumeKind::Last).display()),
@@ -1293,8 +1549,10 @@ impl App {
         self.state = State::Lobby(lobby);
         self.ui.show_lobby();
         // Nobody here asked for the room: say why the game stopped.
-        if me != PeerId(0) {
+        if me != host {
             self.ui.toast(self.ui.text(Text::BackInRoomByHost));
+        } else if restoring {
+            self.ui.toast(self.ui.text(Text::RestoringParty));
         } else if auto {
             self.ui.toast(self.ui.text(Text::BackInRoomJoining));
         }
@@ -1337,13 +1595,14 @@ impl App {
         }
     }
 
-    fn advance(&mut self, frame: &InputFrame) {
+    fn advance(&mut self, frame: &InputFrame, sampled: Instant) {
         let ui_visible = self.ui.is_visible();
         // A solo game stands still under the menu and while the window is not in front.
         let halted = ui_visible || (self.away && matches!(self.state, State::Solo(_)));
         match &mut self.state {
             State::Solo(s) => {
                 s.rewinding = !halted && frame.rewind;
+                s.show_prediction = false;
                 if s.rewinding {
                     // One snapshot back (2 frames); re-run the frame after it to show it.
                     if let Some((snap, pads)) = s.rewind.step_back() {
@@ -1367,6 +1626,11 @@ impl App {
                         s.console.set_fast_forward(i + 1 < n);
                         s.console.run_frame(pads);
                     }
+                    if self.config.run_ahead && !s.ff_on {
+                        let limit = self.config.sprite_limit.applies(s.console.multitap());
+                        s.run_ahead.predict(&s.console, pads, limit);
+                        s.show_prediction = true;
+                    }
                 }
             }
             State::Net(n) => {
@@ -1375,6 +1639,7 @@ impl App {
                 let mut saver = None;
                 // Going back to the room happens after the events: `n` is borrowed here.
                 let mut regroup = None;
+                let mut mismatch = None;
                 for event in n.session.events() {
                     match event {
                         NetEvent::Interrupted { peer, disconnect_in_ms } => {
@@ -1390,8 +1655,9 @@ impl App {
                                 self.ui.toast(&text);
                             }
                         }
-                        NetEvent::Desync { .. } => {
+                        NetEvent::Desync { frame } => {
                             if !n.desync {
+                                mismatch = Some(frame);
                                 n.desync = true;
                                 self.ui.toast(self.ui.text(Text::Desync));
                             }
@@ -1410,18 +1676,28 @@ impl App {
                         NetEvent::Synchronizing { .. } | NetEvent::Synchronized { .. } => {}
                         // A newcomer knocks: the host takes everyone back to the room. The
                         // host's call to go back reaches a guest as `Regroup`.
-                        NetEvent::Knock { .. } if n.me == PeerId(0) => regroup = Some(true),
-                        NetEvent::Regroup if n.me != PeerId(0) => regroup = Some(false),
+                        NetEvent::Knock { .. } if n.me == n.session.host_id() => regroup = Some(true),
+                        NetEvent::Regroup if n.me != n.session.host_id() => regroup = Some(false),
                         NetEvent::Knock { .. } | NetEvent::Regroup => {}
                     }
                 }
+                if let Some(frame) = mismatch {
+                    if n.me == n.session.host_id() && self.last_resync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        if let Some(snapshot) = n.session.recovery_state(frame) {
+                            let state = n.console.encode_state(snapshot);
+                            self.last_resync = Some(Instant::now());
+                            self.regroup(true, Some(state));
+                            return;
+                        }
+                    }
+                }
                 if let Some(auto) = regroup {
-                    self.regroup(auto);
+                    self.regroup(auto, None);
                     return;
                 }
                 // A guest left alone has nobody to play with. The host plays on: the room is
                 // open, and whoever left can join again with the same code.
-                if n.me != PeerId(0) && n.slots.iter().all(|p| *p == n.me || n.gone.contains(p)) {
+                if n.me != n.session.host_id() && n.slots.iter().all(|p| *p == n.me || n.gone.contains(p)) {
                     let text = format_text(self.ui.text(Text::PeerLeft), &n.others(), 0);
                     self.end_game();
                     self.ui.show_main();
@@ -1472,6 +1748,11 @@ impl App {
                 }
                 match n.session.advance(&mut n.console, &words) {
                     Ok(outcome) => {
+                        if !ui_visible && players > 0 && !self.replay.is_playing() {
+                            if let Some(delay) = outcome.local_delay {
+                                n.latency.submit(n.advanced, delay, sampled);
+                            }
+                        }
                         if outcome.advanced {
                             n.advanced += 1;
                             n.last_advance = Instant::now();
@@ -1506,6 +1787,7 @@ impl App {
                         let _ = std::io::Write::flush(&mut std::io::stdout());
                     }
                     n.stats = stats;
+                    n.stats.input_to_present_ms = n.latency.ms();
                 }
             }
             State::Menu | State::Lobby(_) => {}
@@ -1546,15 +1828,23 @@ impl App {
         // With a game the canvas starts transparent (the game layer shows through where the
         // interface draws nothing); the menus have their backdrop.
         self.frame_size = match &self.state {
-            State::Solo(s) => Some(s.console.frame_rgba(&mut self.frame)),
-            State::Net(n) => Some(n.console.frame_rgba(&mut self.frame)),
-            State::Menu | State::Lobby(_) => None,
+            State::Solo(s) => Some(s.picture().frame_rgba(&mut self.frame)),
+            State::Net(n) => {
+                let (w, h) = n.console.frame_rgba(&mut self.frame);
+                if n.me == n.session.host_id() {
+                    let free = n.slots.len() < 4 || !n.idle.is_empty() || !n.gone.is_empty();
+                    n.lobby.spectators.broadcast(&self.frame, w, h, free);
+                }
+                Some((w, h))
+            }
+            State::Lobby(_) => self.viewer.as_ref().and_then(|v| v.picture).map(|(_, w, h)| (w, h)),
+            State::Menu => None,
         }
         .map(|(w, h)| (w as u32, h as u32));
         // Layers only for the frame that is shown, and only when an enhancement uses them.
         if self.config.enhance != Mode::Off {
             match &self.state {
-                State::Solo(s) => _ = s.console.frame_layers(&mut self.layers),
+                State::Solo(s) => _ = s.picture().frame_layers(&mut self.layers),
                 State::Net(n) => _ = n.console.frame_layers(&mut self.layers),
                 State::Menu | State::Lobby(_) => {}
             }
@@ -1666,7 +1956,7 @@ impl Net {
     /// frame this player's input reaches. Refused with what to tell the player when the room
     /// does not let this player save, or for a load without a shared save.
     fn press(&mut self, key: ScriptKey) -> Result<(), Text> {
-        if !self.saves.allows(self.me) {
+        if !self.saves.allows(self.me, self.session.host_id()) {
             return Err(if self.saves == SavePolicy::Off { Text::SavesOff } else { Text::SavesHostOnly });
         }
         match key {
@@ -1695,7 +1985,7 @@ impl Net {
     /// SHA-256. The first failure of a session is printed (later ones every 5 s would flood).
     fn write_state(&self, kind: ResumeKind, snapshot: &Snapshot) -> Result<String, ()> {
         let bytes = self.console.encode_state(snapshot);
-        let dir = netsave::dir();
+        let dir = netsave::dir(self.company_id);
         match netsave::write(&dir, self.console.crc32(), kind, &bytes) {
             Ok(()) => Ok(netsave::sha16(&bytes)),
             Err(err) => {
@@ -1782,8 +2072,8 @@ fn make_ctx<'a>(
             save_slot: None,
             slot_thumb: None,
             can_load: n.session.has_save(),
-            can_save: n.saves.allows(n.me),
-            host: n.me == PeerId(0),
+            can_save: n.saves.allows(n.me, n.session.host_id()),
+            host: n.me == n.session.host_id(),
             away: false,
         }),
         State::Menu | State::Lobby(_) => None,
@@ -1794,6 +2084,25 @@ fn make_ctx<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_replaces_old_game_pixels_and_stops_offering_stale_seats() {
+        let mut v = Viewer::default();
+        let mut rgba = vec![0; 24];
+        let now = Instant::now();
+        let frame = |free| ebobo_net::WatchFrame { width: 2, height: 1, rgb: vec![1, 2, 3, 4, 5, 6], free };
+        assert_eq!(v.status(now, false), WatchState::Waiting);
+        v.receive(frame(true), &mut rgba, now);
+        assert_eq!(rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(v.status(now, false), WatchState::Available);
+        assert_eq!(v.status(now, true), WatchState::Requesting);
+        v.receive(frame(false), &mut rgba, now);
+        assert_eq!(v.status(now, false), WatchState::Full);
+        v.receive(frame(true), &mut rgba, now);
+        assert_eq!(v.status(now, false), WatchState::Available);
+        assert_eq!(v.status(now + Duration::from_secs(4), false), WatchState::Waiting);
+        assert!(v.picture.is_none());
+    }
 
     #[test]
     fn app_format_text_placeholders() {

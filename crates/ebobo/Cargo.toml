@@ -11,6 +11,8 @@ ebobo-art = { path = "../ebobo-art" }
 ebobo-net = { path = "../ebobo-net" }
 sdl2 = { version = "0.38", features = ["bundled", "static-link", "unsafe_textures"] }
 fontdue = "0.9"
+jpeg-encoder = "0.6"
+jpeg-decoder = { version = "0.3", default-features = false }
 directories = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }

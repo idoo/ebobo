@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Linux x86_64 release in Docker and packs dist/ebobo-linux-x86_64.tar.gz
-# (binary + Steam Deck installer). Works from an Apple Silicon Mac (amd64 emulation).
+# Build once for x86_64 Linux desktops and Steam Deck (also works on Apple Silicon).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,17 +16,31 @@ docker run --rm --platform linux/amd64 \
     "$image" \
     sh -c 'cargo build --release -p ebobo --locked && mkdir -p /src/dist/linux && cp /target/release/ebobo /src/dist/linux/ebobo && strip /src/dist/linux/ebobo'
 
-stage=dist/ebobo-steamdeck
-rm -rf "$stage"
-mkdir -p "$stage"
-cp dist/linux/ebobo "$stage/ebobo"
-cp packaging/linux/install-steamdeck.sh "$stage/install.sh"
-cp packaging/icon/ebobo.png "$stage/ebobo.png" 2>/dev/null || true
-cp README.md "$stage/README.md" 2>/dev/null || true
-mkdir -p "$stage/steam"
-cp packaging/steam/*.png "$stage/steam/"
-chmod +x "$stage/ebobo" "$stage/install.sh"
-# bsdtar on macOS would embed com.apple.provenance xattrs that GNU tar warns about.
-COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -czf dist/ebobo-steamdeck.tar.gz ebobo-steamdeck
+# macOS bsdtar otherwise embeds provenance metadata that GNU tar warns about.
+tar_flags=(--no-xattrs)
+if [[ $OSTYPE == darwin* ]]; then
+    tar_flags+=(--no-mac-metadata)
+fi
+
+pack() {
+    local name=$1 archive=$2 stage="dist/$1"
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    install -m 755 dist/linux/ebobo packaging/linux/uninstall.sh "$stage/"
+    install -m 644 packaging/icon/ebobo.png README.md LICENSE "$stage/"
+    if [[ $name == ebobo-steamdeck ]]; then
+        install -m 755 packaging/linux/install-steamdeck.sh "$stage/install.sh"
+        install -m 755 packaging/linux/install-linux.sh "$stage/"
+        mkdir -p "$stage/steam"
+        cp packaging/steam/*.png "$stage/steam/"
+    else
+        install -m 755 packaging/linux/install-linux.sh "$stage/install.sh"
+    fi
+    COPYFILE_DISABLE=1 tar "${tar_flags[@]}" -czf "dist/$archive" -C dist "$name"
+}
+
+pack ebobo-linux ebobo-linux-x86_64.tar.gz
+# The online installer and the in-app updater expect this archive and directory.
+pack ebobo-steamdeck ebobo-steamdeck.tar.gz
 cp packaging/linux/install-online.sh dist/install-steamdeck.sh
-echo "dist/ebobo-steamdeck.tar.gz dist/install-steamdeck.sh"
+echo "dist/ebobo-linux-x86_64.tar.gz dist/ebobo-steamdeck.tar.gz dist/install-steamdeck.sh"

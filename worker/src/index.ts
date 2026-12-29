@@ -9,17 +9,18 @@ interface Peer {
   id: number;
   name: string;
   role: Role;
+  /** The reconnect URL remains valid across a change of authority. */
+  originalRole?: Role;
+  /** Public incarnation, distinct from the private rejoin credential. */
+  party?: string;
+  handover?: unknown;
   /** Issued in `welcome`; proves identity on `?rejoin=<id>&secret=<secret>`. */
   secret: string;
   /** How long this peer's id stays reserved after an abnormal close (ms). */
   grace: number;
 }
 /** A peer whose socket dropped; its id is reserved until `until`. Storage key `away:<id>`. */
-interface Away {
-  id: number;
-  name: string;
-  role: Role;
-  secret: string;
+interface Away extends Peer {
   until: number;
 }
 
@@ -98,6 +99,7 @@ export class Room extends DurableObject<Env> {
     const graceParam = Number(url.searchParams.get("grace") ?? "");
     const grace = Number.isFinite(graceParam) && graceParam > 0 ? Math.min(graceParam, GRACE_MS) : GRACE_MS;
     const rejoin = url.searchParams.get("rejoin");
+    const party = url.searchParams.get("party") === "1";
 
     const peers = this.peers();
     const away = await this.awayPeers();
@@ -109,11 +111,11 @@ export class Room extends DurableObject<Env> {
       const secret = url.searchParams.get("secret") ?? "";
       const a = away.get(rid);
       const live = peers.find((x) => x.p.id === rid);
-      if (secret && a && a.secret === secret && a.role === role) {
+      if (secret && a && a.secret === secret && (a.originalRole ?? a.role) === role) {
         await this.ctx.storage.delete(`away:${rid}`);
-        me = { id: rid, name: a.name, role: a.role, secret, grace };
+        me = { ...a, grace };
         back = true;
-      } else if (secret && live && live.p.secret === secret && live.p.role === role) {
+      } else if (secret && live && live.p.secret === secret && (live.p.originalRole ?? live.p.role) === role) {
         // The server has not noticed the drop yet: the new socket takes over silently.
         live.ws.serializeAttachment(null);
         try {
@@ -135,11 +137,14 @@ export class Room extends DurableObject<Env> {
         id = 0;
       } else {
         if (!hasHost) return err(404, "no_room");
-        if (all.length >= 4) return err(409, "room_full");
-        if (await this.ctx.storage.get<boolean>("locked")) return err(409, "room_locked");
+        const extended = party && all.every((p) => p.party);
+        if (!extended && (all.length >= 4 || all.some((p) => p.id >= 4 || (p.role === "host" && p.id !== 0)))) {
+          return err(409, "room_full");
+        }
         const used = new Set(all.map((p) => p.id));
-        id = [1, 2, 3].find((i) => !used.has(i)) ?? -1;
+        id = (extended ? [0, 1, 2, 3, 4, 5] : [1, 2, 3]).find((i) => !used.has(i)) ?? -1;
         if (id < 0) return err(409, "room_full");
+        if (await this.ctx.storage.get<boolean>("locked")) return err(409, "room_locked");
       }
       if (role === "host") {
         const now = Date.now();
@@ -148,7 +153,7 @@ export class Room extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(now + NO_GUEST_MS);
       }
       const secret = Array.from(crypto.getRandomValues(new Uint8Array(16)), (x) => x.toString(16).padStart(2, "0")).join("");
-      me = { id, name, role, secret, grace };
+      me = { id, name, role, secret, grace, party: party ? crypto.randomUUID() : undefined };
     }
 
     const pair = new WebSocketPair();
@@ -159,21 +164,24 @@ export class Room extends DurableObject<Env> {
     // Re-read after the awaits so concurrent joins are reflected.
     const others = this.peers(server);
     const stillAway = [...(await this.awayPeers()).values()].filter((a) => a.id !== me.id);
+    const host = [me, ...others.map((x) => x.p), ...stillAway].find((p) => p.role === "host");
     Room.send(
       server,
       JSON.stringify({
         t: "welcome",
         id: me.id,
         secret: me.secret,
+        host: host?.id,
+        handover: me.handover,
         peers: [
-          ...others.map((x) => ({ id: x.p.id, name: x.p.name })),
-          ...stillAway.map((a) => ({ id: a.id, name: a.name, away: true })),
+          ...others.map((x) => ({ id: x.p.id, name: x.p.name, party: x.p.party })),
+          ...stillAway.map((a) => ({ id: a.id, name: a.name, party: a.party, away: true })),
         ],
         ip: req.headers.get("CF-Connecting-IP") ?? "",
       }),
     );
     if (back) this.broadcast(JSON.stringify({ t: "back", id: me.id }), server);
-    else if (!replaced) this.broadcast(JSON.stringify({ t: "joined", id: me.id, name: me.name }), server);
+    else if (!replaced) this.broadcast(JSON.stringify({ t: "joined", id: me.id, name: me.name, party: me.party }), server);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -190,6 +198,29 @@ export class Room extends DurableObject<Env> {
       }
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
       const o = obj as Record<string, unknown>;
+      // Only the room may announce membership or a change of authority.
+      if (typeof o.t !== "string" || ["welcome", "joined", "left", "away", "back", "host", "refused"].includes(o.t)) return;
+      if (o.t === "transfer") {
+        if (me.role !== "host" || "to" in o) return;
+        const peers = this.peers(ws);
+        const target = peers.find((x) => x.p.id === o.id && x.p.party && x.p.party === o.party);
+        if (!me.party || !target || peers.some((x) => !x.p.party) || [...(await this.awayPeers()).values()].some((p) => !p.party)) {
+          Room.send(ws, JSON.stringify({ t: "refused" }));
+          return;
+        }
+        // No await between validating the live sockets and changing both attachments.
+        if (target.ws.readyState !== WebSocket.OPEN || ws.readyState !== WebSocket.OPEN) {
+          Room.send(ws, JSON.stringify({ t: "refused" }));
+          return;
+        }
+        ws.serializeAttachment({ ...me, originalRole: me.originalRole ?? me.role, role: "guest", handover: undefined });
+        target.ws.serializeAttachment({
+          ...target.p, originalRole: target.p.originalRole ?? target.p.role, role: "host", handover: o.handover,
+        });
+        Room.send(target.ws, JSON.stringify({ t: "host", host: target.p.id, handover: o.handover }));
+        this.broadcast(JSON.stringify({ t: "host", host: target.p.id }), target.ws);
+        return;
+      }
       if ((o.t === "lock" || o.t === "unlock") && !("to" in o)) {
         if (me.role === "host") await this.ctx.storage.put("locked", o.t === "lock");
         return;
@@ -241,7 +272,7 @@ export class Room extends DurableObject<Env> {
     }
     if (!me) return;
     const until = Date.now() + me.grace;
-    const away: Away = { id: me.id, name: me.name, role: me.role, secret: me.secret, until };
+    const away: Away = { ...me, until };
     await this.ctx.storage.put(`away:${me.id}`, away);
     this.broadcast(JSON.stringify({ t: "away", id: me.id }));
     const alarm = await this.ctx.storage.getAlarm();

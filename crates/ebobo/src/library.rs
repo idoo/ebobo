@@ -1,4 +1,4 @@
-//! ROM library: folder scan, CRC index, ROM file and .zip loading. Owner: canvas slice.
+//! ROM library: folder scan, CRC index, ROM, ZIP and IPS/BPS sidecar loading.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -10,10 +10,13 @@ use std::time::UNIX_EPOCH;
 
 use ebobo_console::{Region, System};
 
+mod patch;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RomEntry {
+    /// For variants this is the sidecar itself: deleting a variant never deletes the base.
     pub path: PathBuf,
-    /// Display name: file stem without extension (zip: the stem of the ROM entry inside).
+    /// ROM stem (inside a ZIP if applicable), plus the variant label for a sidecar.
     pub name: String,
     pub system: System,
     /// `RomId::crc32`, the netplay identity.
@@ -26,6 +29,21 @@ pub struct RomEntry {
     /// When the file was last modified, seconds since the Unix epoch (0 = unknown). Orders
     /// entries with the same name newest first and dates them in the picker.
     pub mtime: u64,
+}
+
+impl RomEntry {
+    /// A patch or its source may have been replaced since the library scan. Never launch
+    /// or send different bytes under the selected cartridge's identity.
+    pub fn load(&self) -> Result<Vec<u8>, RomFileError> {
+        if !is_patch(&self.path) {
+            return load_rom_file(&self.path);
+        }
+        let (entry, bytes) = open_variant(&self.path)?;
+        if entry.crc32 != self.crc32 || entry.system != self.system {
+            return Err(RomFileError::Read("ROM patch or source changed; rescan the library".into()));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Extensions of ROM images, lower case: NES, then Mega Drive. `.bin` is used for many other
@@ -122,17 +140,111 @@ impl std::fmt::Display for RomFileError {
     }
 }
 
+fn is_patch(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ips") || e.eq_ignore_ascii_case("bps"))
+}
+
+fn is_source(path: &Path) -> bool {
+    is_rom_ext(path) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+// One index per directory containing patches. Match the longest stem (or complete
+// filename) first, so Game.v2.ips cannot accidentally patch Game.nes when Game.v2.nes
+// exists. Two files with the same stem require the full filename to disambiguate.
+#[derive(Default)]
+struct Sources(HashMap<String, Option<PathBuf>>);
+
+impl Sources {
+    fn in_dir(dir: &Path) -> Result<Self, RomFileError> {
+        let mut sources = Self::default();
+        for file in fs::read_dir(dir).map_err(|e| RomFileError::Read(e.to_string()))? {
+            let path = file.map_err(|e| RomFileError::Read(e.to_string()))?.path();
+            if !is_source(&path) || !path.is_file() {
+                continue;
+            }
+            for key in [path.file_name(), path.file_stem()].into_iter().flatten().filter_map(|s| s.to_str()) {
+                sources.0.entry(key.to_ascii_lowercase()).and_modify(|v| *v = None).or_insert_with(|| Some(path.clone()));
+            }
+        }
+        Ok(sources)
+    }
+
+    fn open(&self, path: &Path) -> Result<(RomEntry, Vec<u8>), RomFileError> {
+        let name = path.file_stem().and_then(|s| s.to_str()).ok_or(RomFileError::NotRom)?;
+        let key = name.to_ascii_lowercase();
+        let mut prefix = key.as_str();
+        loop {
+            if let Some(source) = self.0.get(prefix) {
+                let source = source.as_deref().ok_or_else(|| RomFileError::Read("ambiguous patch source; include the ROM extension".into()))?;
+                let label = name[prefix.len()..].trim_start_matches(['.', ' ', '-']);
+                return read_variant(path, source, label);
+            }
+            let Some(i) = prefix.rfind('.').max(prefix.rfind(" - ")) else {
+                return Err(RomFileError::Read("no matching ROM beside the patch".into()));
+            };
+            prefix = &prefix[..i];
+        }
+    }
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, RomFileError> {
+    let too_large = || {
+        if limit == MAX_ROM_BYTES {
+            RomFileError::TooLarge
+        } else {
+            RomFileError::Read(format!("patch larger than {} MiB", limit >> 20))
+        }
+    };
+    let file = fs::File::open(path).map_err(|e| RomFileError::Read(e.to_string()))?;
+    let size = file.metadata().map_err(|e| RomFileError::Read(e.to_string()))?.len();
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| RomFileError::Read(e.to_string()))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn open_variant(path: &Path) -> Result<(RomEntry, Vec<u8>), RomFileError> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Sources::in_dir(dir)?.open(path)
+}
+
+fn read_variant(path: &Path, source: &Path, label: &str) -> Result<(RomEntry, Vec<u8>), RomFileError> {
+    let (base, inner) = read_rom(source)?;
+    let system = ebobo_console::identify(&base).ok_or(RomFileError::NotRom)?.system;
+    // Allow room for command overhead even for a full-size literal replacement.
+    let patch = read_limited(path, 2 * MAX_ROM_BYTES)?;
+    let format = ext_lower(path).ok_or(RomFileError::NotRom)?;
+    let bytes = match format.as_str() {
+        "ips" => patch::ips(base, &patch)?,
+        "bps" => patch::bps(&base, &patch)?,
+        _ => return Err(RomFileError::NotRom),
+    };
+    let title = inner.unwrap_or_else(|| stem(source));
+    let format = format.to_ascii_uppercase();
+    let name = if label.is_empty() { format!("{title} - {format}") } else { format!("{title} - {label} ({format})") };
+    let mtime = fs::metadata(path).map_or(0, |m| mtime_secs(mtime_nanos(&m)));
+    let entry = make_entry(path, &bytes, Some(name), mtime)?;
+    if entry.system != system {
+        return Err(RomFileError::NotRom);
+    }
+    Ok((entry, bytes))
+}
+
 /// Reads the ROM bytes and, for a zip, the stem of the ROM entry inside: the first file with
 /// one of `ROM_EXTS`.
 fn read_rom(path: &Path) -> Result<(Vec<u8>, Option<String>), RomFileError> {
     let read = |e: &dyn std::fmt::Display| RomFileError::Read(e.to_string());
-    let meta = fs::metadata(path).map_err(|e| read(&e))?;
-    if meta.len() > MAX_ROM_BYTES {
-        return Err(RomFileError::TooLarge);
-    }
     match ext_lower(path).as_deref() {
         Some("zip") => {
             let file = fs::File::open(path).map_err(|e| read(&e))?;
+            if file.metadata().map_err(|e| read(&e))?.len() > MAX_ROM_BYTES {
+                return Err(RomFileError::TooLarge);
+            }
             let mut zip = zip::ZipArchive::new(file).map_err(|e| read(&e))?;
             for i in 0..zip.len() {
                 let mut entry = zip.by_index(i).map_err(|e| read(&e))?;
@@ -153,13 +265,16 @@ fn read_rom(path: &Path) -> Result<(Vec<u8>, Option<String>), RomFileError> {
             }
             Err(RomFileError::NoRomInZip)
         }
-        _ => fs::read(path).map(|b| (b, None)).map_err(|e| read(&e)),
+        _ => read_limited(path, MAX_ROM_BYTES).map(|b| (b, None)),
     }
 }
 
 /// Reads a ROM file: `.nes`, `.md`, `.gen`, `.smd`, `.bin` as is, `.zip` = the first entry
-/// inside with one of those extensions.
+/// inside with one of those extensions. `.ips` and `.bps` select a patched image.
 pub fn load_rom_file(path: &Path) -> Result<Vec<u8>, RomFileError> {
+    if is_patch(path) {
+        return open_variant(path).map(|(_, bytes)| bytes);
+    }
     read_rom(path).map(|(bytes, _)| bytes)
 }
 
@@ -332,6 +447,9 @@ impl Shared {
 
     fn read_entry(&self, path: &Path) -> Result<RomEntry, RomFileError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if is_patch(path) {
+            return open_variant(path).map(|(entry, _)| entry);
+        }
         let (bytes, inner) = read_rom(path)?;
         let mtime = fs::metadata(path).map_or(0, |m| mtime_secs(mtime_nanos(&m)));
         make_entry(path, &bytes, inner, mtime)
@@ -359,6 +477,7 @@ impl Shared {
         let mut found: Vec<RomEntry> = Vec::new();
         let mut crcs = HashSet::new();
         let mut budget = MAX_FILES;
+        let mut patches = Vec::new();
         let mut add = |entry: RomEntry, found: &mut Vec<RomEntry>| {
             if crcs.insert(entry.crc32) {
                 if live {
@@ -370,7 +489,7 @@ impl Shared {
         };
         for dir in &self.dirs {
             let mut files = Vec::new();
-            collect_files(dir, 0, &mut files, &mut budget);
+            collect_files(dir, 0, &mut files, &mut patches, &mut budget);
             for (path, size, mtime) in files {
                 let row = match old_cache.get(&path) {
                     Some(row) if row.size == size && row.mtime == mtime => row.clone(),
@@ -394,8 +513,32 @@ impl Shared {
                 new_cache.insert(path, row);
             }
         }
+        // Patch entries depend on two files and on filename ambiguity in their folder.
+        // Re-evaluate them after the base files, never reuse a one-file cache record.
+        patches.sort_unstable();
+        patches.dedup();
+        for group in patches.chunk_by(|a, b| a.parent() == b.parent()) {
+            let Some(dir) = group[0].parent() else { continue };
+            let Ok(sources) = Sources::in_dir(dir) else { continue };
+            for path in group {
+                match sources.open(path) {
+                    Ok((entry, _)) => add(entry, &mut found),
+                    Err(err) => eprintln!("ebobo: skipping {}: {err}", path.display()),
+                }
+            }
+        }
+        let mut outside_patches = Vec::new();
         for entry in lock(&self.extra).iter() {
-            add(entry.clone(), &mut found);
+            if !is_patch(&entry.path) {
+                add(entry.clone(), &mut found);
+            } else if patches.binary_search(&entry.path).is_err() {
+                outside_patches.push(entry.path.clone());
+            }
+        }
+        for path in outside_patches {
+            if let Ok(current) = self.read_entry(&path) {
+                add(current, &mut found);
+            }
         }
         *lock(&self.entries) = found;
         self.bump();
@@ -422,8 +565,8 @@ fn cached_entries(cache_path: &Path) -> Vec<RomEntry> {
 }
 
 /// Collects files with a ROM extension (`ROM_EXTS`) or `.zip`, ≤ 8 MiB, under `dir` in name
-/// order, depth-first.
-fn collect_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>, budget: &mut usize) {
+/// order, depth-first. Collect sidecars separately so they cannot crowd out originals.
+fn collect_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>, patches: &mut Vec<PathBuf>, budget: &mut usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     items.sort();
@@ -438,12 +581,11 @@ fn collect_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>, 
         let Ok(meta) = fs::metadata(&path) else { continue };
         if meta.is_dir() {
             if depth < MAX_DEPTH {
-                collect_files(&path, depth + 1, out, budget);
+                collect_files(&path, depth + 1, out, patches, budget);
             }
-        } else if meta.is_file()
-            && (is_rom_ext(&path) || ext_lower(&path).as_deref() == Some("zip"))
-            && meta.len() <= MAX_ROM_BYTES
-        {
+        } else if meta.is_file() && is_patch(&path) && patches.len() < MAX_FILES {
+            patches.push(path);
+        } else if meta.is_file() && is_source(&path) && meta.len() <= MAX_ROM_BYTES {
             *budget -= 1;
             out.push((path, meta.len(), mtime_nanos(&meta)));
         }
@@ -595,6 +737,147 @@ mod tests {
 
     fn crc(bytes: &[u8]) -> u32 {
         ebobo_console::identify(bytes).unwrap().crc32
+    }
+
+    fn bps_number(mut n: usize, out: &mut Vec<u8>) {
+        while n >= 128 {
+            out.push((n & 127) as u8);
+            n = (n >> 7) - 1;
+        }
+        out.push(n as u8 | 128);
+    }
+
+    fn bps_fixture(source: &[u8], target: &[u8], commands: &[u8]) -> Vec<u8> {
+        let mut out = b"BPS1".to_vec();
+        bps_number(source.len(), &mut out);
+        bps_number(target.len(), &mut out);
+        out.extend_from_slice(b"\x82ok"); // Metadata, not commands.
+        out.extend_from_slice(commands);
+        for bytes in [source, target] {
+            out.extend_from_slice(&ebobo_console::crc32(&[bytes]).to_le_bytes());
+        }
+        let crc = ebobo_console::crc32(&[&out]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn bps_relative_cursors_overlap_and_checksums() {
+        let source = b"abcdefgh";
+        let target = b"ab!efcdcdcdcda";
+        // Source read, literal, forward/backward source copies, overlapping target
+        // copy from position 5, then a backward target copy from position 0.
+        let commands = b"\x84\x81!\x86\x88\x86\x89\x97\x8a\x83\x97";
+        let mut data = bps_fixture(source, target, commands);
+        assert_eq!(patch::bps(source, &data).unwrap(), target);
+        assert!(patch::bps(b"abcdefgX", &data).unwrap_err().to_string().contains("source CRC"));
+        assert!(patch::bps(b"abc", &data).is_err());
+        let bad_target = bps_fixture(source, b"ab!efcdcdcdcdb", commands);
+        assert!(patch::bps(source, &bad_target).unwrap_err().to_string().contains("target CRC"));
+        data[8] ^= 1;
+        assert!(patch::bps(source, &data).unwrap_err().to_string().contains("patch CRC"));
+    }
+
+    #[test]
+    fn bps_rejects_bad_offsets_lengths_and_integer_overflow() {
+        for commands in [
+            &b"\x83\x80"[..], // Target copy before any output.
+            b"\x82\x83",      // Negative source offset.
+            b"\x82\x82",      // Past source end.
+            b"\x84",          // Beyond target size.
+            b"\x81",          // Missing literal (must not read the checksum).
+            b"\x80\x80",      // Extra command after target complete.
+            b"",              // Short output.
+            &[0x7f; 16],
+        ] {
+            let data = bps_fixture(b"a", b"a", commands);
+            assert!(patch::bps(b"a", &data).is_err(), "{commands:?}");
+        }
+    }
+
+    #[test]
+    fn ips_records_expansion_resize_and_malformed_inputs() {
+        let data = b"PATCH\0\0\x01\0\x02xy\0\0\x05\0\0\0\x03zEOF";
+        assert_eq!(patch::ips(b"abc".to_vec(), data).unwrap(), b"axy\0\0zzz");
+        let truncated = [&data[..], b"\0\0\x06"].concat();
+        assert_eq!(patch::ips(b"abc".to_vec(), &truncated).unwrap(), b"axy\0\0z");
+        for end in 0..data.len() {
+            assert!(patch::ips(Vec::new(), &data[..end]).is_err());
+        }
+        assert_eq!(patch::ips(Vec::new(), b"PATCH\x7f\xff\xff\0\x02zzEOF"), Err(RomFileError::TooLarge));
+        assert_eq!(patch::ips(Vec::new(), b"PATCHEOF\x80\0\x01"), Err(RomFileError::TooLarge));
+        assert!(patch::ips(Vec::new(), b"PATCHEOF!").is_err());
+        assert!(patch::ips(Vec::new(), b"PATCH\0\0\0\0\0\0\0xEOF").is_err());
+    }
+
+    #[test]
+    fn library_variants_preserve_source_and_revalidate_on_launch_and_rescan() {
+        let root = temp_dir("variants");
+        let base = root.join("Game.nes");
+        let ips = root.join("Game.ips");
+        let bps = root.join("game - Alternate.BPS");
+        let source = rom(0, false, 1);
+        let mut first = source.clone();
+        first[16] = 2;
+        let mut second = source.clone();
+        second[16] = 3;
+        let mut commands = b"\xbc\x81\x03".to_vec(); // Copy 16 bytes, emit one, copy the remainder.
+        bps_number((source.len() - 18) << 2, &mut commands);
+        fs::write(&base, &source).unwrap();
+        fs::write(&ips, b"PATCH\0\0\x10\0\x01\x02EOF").unwrap();
+        fs::write(&bps, bps_fixture(&source, &second, &commands)).unwrap();
+        fs::write(root.join("Game.bad.ips"), b"PATCH").unwrap();
+        fs::write(root.join("Game.noop.ips"), b"PATCHEOF").unwrap();
+        let lib = Library::with_cache(vec![root.clone()], root.join("cache.tsv"));
+        wait(&lib);
+        assert_eq!(lib.entries().len(), 3);
+        for (path, image) in [(&base, &source), (&ips, &first), (&bps, &second)] {
+            let entry = lib.find_crc(crc(image)).unwrap();
+            assert_eq!(&entry.path, path);
+            assert_eq!(&entry.load().unwrap(), image);
+            assert_eq!(&load_rom_file(path).unwrap(), image);
+        }
+        let stale = lib.find_crc(crc(&first)).unwrap();
+        assert_eq!(stale.name, "Game - IPS");
+        assert_eq!(lib.find_crc(crc(&second)).unwrap().name, "Game - Alternate (BPS)");
+        assert_eq!(fs::read(&base).unwrap(), source);
+        let replacement = rom(0, false, 4);
+        fs::write(&base, &replacement).unwrap();
+        set_mtime(&base, 1_600_000_000);
+        assert!(stale.load().is_err());
+        assert!(load_rom_file(&bps).is_err());
+        lib.rescan();
+        wait(&lib);
+        assert_eq!(lib.entries().len(), 2);
+        assert!(lib.find_crc(crc(&first)).is_none());
+        assert!(lib.find_crc(crc(&second)).is_none());
+        fs::remove_file(&ips).unwrap();
+        lib.forget(&ips);
+        assert_eq!(lib.entries().len(), 1);
+        assert_eq!(fs::read(&base).unwrap(), replacement);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_patch_matches_longest_unique_sibling_or_explicit_extension() {
+        let root = temp_dir("sidecar-zip");
+        fs::write(root.join("Game.nes"), rom(0, false, 1)).unwrap();
+        let mut source = rom(0, false, 2);
+        zip_with(&root.join("Game.v2.zip"), "inside.nes", &source);
+        let patch = root.join("Game.v2.Hard.IPS");
+        fs::write(&patch, b"PATCH\0\0\x10\0\x01\x05EOF").unwrap();
+        source[16] = 5;
+        assert_eq!(load_rom_file(&patch).unwrap(), source);
+        fs::write(root.join("Game.v2.nes"), rom(0, false, 3)).unwrap();
+        assert!(load_rom_file(&patch).is_err());
+        let explicit = root.join("Game.v2.zip.Hard.IPS");
+        fs::rename(patch, &explicit).unwrap();
+        let lib = Library::with_cache(vec![], root.join("cache.tsv"));
+        wait(&lib);
+        let entry = lib.add_file(&explicit).unwrap();
+        assert_eq!(entry.name, "inside - Hard (IPS)");
+        assert_eq!(entry.load().unwrap(), source);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -64,7 +64,6 @@ impl Nes {
             info.region = region;
         }
         let mut bus = bus::Bus::new(&info)?;
-        bus.set_four_score(info.four_score);
         let mut cpu = cpu::Cpu::new();
         cpu.power_on(&mut bus);
         Ok(Nes { cpu, bus, info })
@@ -103,7 +102,8 @@ impl Nes {
         self.cpu.reset(&mut self.bus);
     }
 
-    /// Four Score / NES Satellite adapter: controllers 3 and 4 become readable.
+    /// Connect or disconnect controllers 3 and 4. NES 2.0 device 3 always uses the
+    /// Famicom expansion port when connected; all other games use Four Score.
     pub fn set_four_score(&mut self, on: bool) {
         self.bus.set_four_score(on);
     }

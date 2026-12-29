@@ -20,9 +20,10 @@ use crate::config;
 /// minute at 60 fps): a game started by mistake and left at once keeps the real one.
 pub const LAST_AFTER_FRAMES: u64 = 3600;
 
-/// `<data dir>/netplay`.
-pub fn dir() -> PathBuf {
-    config::data_dir().join("netplay")
+/// Group zero keeps existing online saves in place. Never use a display name as a path.
+pub fn dir(company_id: u32) -> PathBuf {
+    let root = config::data_dir().join("netplay");
+    if company_id == 0 { root } else { root.join(format!("{company_id:08x}")) }
 }
 
 /// `last` / `save`: the file name part and the word on stdout.

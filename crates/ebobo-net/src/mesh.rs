@@ -18,6 +18,10 @@ use crate::stun;
 use crate::transport::{self, PeerId, RelayHandle, RelayOut, Route, RouteKind, Source, Transport};
 use crate::{normalize_code, random_code, random_token, NetError, DEFAULT_DIRECT_PORT};
 
+#[path = "spectator.rs"]
+mod spectator;
+pub use spectator::{Spectators, WatchFrame};
+
 #[derive(Clone, Debug)]
 pub(crate) struct MeshConfig {
     /// Signaling server base URL, e.g. `https://ebobo-signal.example.workers.dev`.
@@ -51,6 +55,8 @@ pub(crate) enum MeshEvent {
     /// fallen-back pair returned to direct, or a direct peer roamed to a new address.
     RouteChanged { id: PeerId, kind: RouteKind },
     PeerLeft { id: PeerId },
+    HostChanged { id: PeerId, handover: Value },
+    TransferRefused,
     /// The server lost this peer's WebSocket; it may rejoin within the grace period.
     PeerAway { id: PeerId },
     /// An away peer rejoined (also sent for every non-away peer listed in a `welcome`).
@@ -207,8 +213,11 @@ pub(crate) struct Mesh {
     last_keepalive: Instant,
     /// A `welcome` arrived (later ones are rejoins after a WebSocket drop).
     welcomed: bool,
+    host: PeerId,
+    incarnations: HashMap<PeerId, String>,
     /// Handed to the game (`Link`): game health thresholds and relay mirroring.
     in_game: bool,
+    audience: spectator::Audience,
 }
 
 const _: fn() = || {
@@ -295,7 +304,10 @@ impl Mesh {
             failed: false,
             last_keepalive: now,
             welcomed: false,
+            host: PeerId(0),
+            incarnations: HashMap::new(),
             in_game: false,
+            audience: spectator::Audience::default(),
         }
     }
 
@@ -324,6 +336,10 @@ impl Mesh {
                     }
                 }
             }
+        }
+        if !self.in_game && self.audience.enabled && self.me == self.host_id() {
+            let transport = &mut self.transport;
+            self.audience.lobby(now, |id, packet| transport.send(id, packet));
         }
         if now - self.last_keepalive >= KEEPALIVE_EVERY {
             self.last_keepalive = now;
@@ -361,10 +377,30 @@ impl Mesh {
         self.me
     }
 
-    /// Every peer with a decided route.
+    pub(crate) fn set_spectators(&mut self, endpoint: Spectators) {
+        self.audience.endpoint = endpoint;
+        self.audience.enabled = true;
+    }
+
+    /// Classify already connected viewers again at each start, including after a promotion.
+    pub(crate) fn set_players(&mut self, slots: &[PeerId]) {
+        self.audience.reset();
+        for &peer in self.routes.keys() {
+            if !slots.contains(&peer) {
+                self.audience.add(peer);
+            }
+        }
+    }
+
+    pub(crate) fn is_viewer(&self, id: PeerId) -> bool {
+        self.me == self.host_id() && self.audience.contains(id)
+    }
+
+    /// Only the host grants seats on regroup; guests still need routes to newly admitted peers.
     pub(crate) fn routed(&self) -> Vec<(PeerId, RouteKind)> {
         let mut list: Vec<(PeerId, RouteKind)> =
-            self.routes.keys().filter_map(|&id| Some((id, self.transport.route_kind(id)?))).collect();
+            self.routes.keys().filter(|&&id| !self.is_viewer(id))
+                .filter_map(|&id| Some((id, self.transport.route_kind(id)?))).collect();
         list.sort_by_key(|(id, _)| *id);
         list
     }
@@ -410,12 +446,54 @@ impl Mesh {
         }
     }
 
+    pub(crate) fn host_id(&self) -> PeerId {
+        self.host
+    }
+
+    pub(crate) fn transfer_host(&mut self, id: PeerId, handover: Value) -> bool {
+        let Some(party) = self.incarnations.get(&id) else { return false };
+        self.transport.send_text(json!({"t":"transfer", "id":id.0, "party":party, "handover":handover}).to_string());
+        true
+    }
+
+    fn note_incarnation(&mut self, id: PeerId, v: &Value) {
+        if let Some(party) = v["party"].as_str() {
+            self.incarnations.insert(id, party.to_owned());
+        }
+    }
+
     fn on_server(&mut self, v: &Value) {
         let id_of = |key: &str| v.get(key).and_then(Value::as_u64).map(|n| PeerId(n as u8));
-        match v.get("t").and_then(Value::as_str) {
-            Some("welcome") => {
+        let kind = v.get("t").and_then(Value::as_str);
+        if matches!(kind, Some("host" | "welcome")) && v.get("from").is_none() {
+            if let Some(id) = id_of("host").filter(|id| *id != self.host) {
+                self.host = id;
+                if self.audience.enabled && self.me == id {
+                    // A guest has routes to everyone. The handover supersedes the last
+                    // game's viewers: some may already have joined as players.
+                    if let Some(order) = v["handover"]["order"].as_array() {
+                        self.audience.reset();
+                        for &peer in self.peers.keys() {
+                            if !order.iter().any(|seat| seat.as_u64() == Some(u64::from(peer.0))) {
+                                self.audience.add(peer);
+                            }
+                        }
+                    }
+                }
+                self.events.push(MeshEvent::HostChanged { id, handover: v["handover"].clone() });
+            }
+        }
+        match kind {
+            Some("refused") if v.get("from").is_none() => self.events.push(MeshEvent::TransferRefused),
+            Some("welcome") if v.get("from").is_none() => {
                 let Some(me) = id_of("id") else { return };
                 let list = v.get("peers").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.incarnations.clear();
+                for p in &list {
+                    if let Some(id) = p["id"].as_u64() {
+                        self.note_incarnation(PeerId(id as u8), p);
+                    }
+                }
                 let listed: Vec<(PeerId, String, bool)> = list
                     .iter()
                     .filter_map(|p| {
@@ -452,6 +530,7 @@ impl Mesh {
             }
             Some("joined") => {
                 let Some(id) = id_of("id") else { return };
+                self.note_incarnation(id, v);
                 let name = v.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 self.peer_joined(id, name);
             }
@@ -524,6 +603,7 @@ impl Mesh {
     }
 
     fn peer_left(&mut self, id: PeerId) {
+        self.incarnations.remove(&id);
         self.peers.remove(&id);
         self.forget_route(id);
         self.events.push(MeshEvent::PeerLeft { id });
@@ -532,6 +612,7 @@ impl Mesh {
     /// Stops sending to `id` (it said BYE or stopped answering); a device that joins under
     /// this id later gets a new route.
     fn forget_route(&mut self, id: PeerId) {
+        self.audience.remove(id);
         if self.routes.remove(&id).is_some() {
             self.transport.remove_route(id);
         }
@@ -543,7 +624,7 @@ impl Mesh {
     /// a room that would otherwise count as full.
     fn give_up(&mut self, id: PeerId) {
         self.forget_route(id);
-        if self.me == PeerId(0) && matches!(self.mode, Mode::Room { .. }) {
+        if self.me == self.host && matches!(self.mode, Mode::Room { .. }) {
             self.transport.send_text(json!({"t": "drop", "id": id.0}).to_string());
         }
     }
@@ -597,7 +678,11 @@ impl Mesh {
             return;
         }
         self.peers.entry(id).or_insert_with(PeerState::new);
-        self.events.push(MeshEvent::PeerJoined { id, name });
+        if self.audience.enabled && self.me == self.host_id() {
+            self.audience.pending(id, &name);
+        } else {
+            self.events.push(MeshEvent::PeerJoined { id, name });
+        }
         self.send_cands(id);
     }
 
@@ -621,6 +706,9 @@ impl Mesh {
     }
 
     fn adopt_route(&mut self, peer: PeerId, route: Route) {
+        if self.in_game && !self.routes.contains_key(&peer) {
+            self.audience.add(peer);
+        }
         if let Some(st) = self.peers.get_mut(&peer) {
             let now = Instant::now();
             st.decided = true;
@@ -761,6 +849,22 @@ impl Mesh {
                     self.on_punch_ack(src, token, PeerId(from), PeerId(to))
                 }
                 Some(Packet::Keepalive) => {}
+                Some(Packet::Watch(body)) if !self.in_game => {
+                    let host = self.host_id();
+                    let Some(id) = self.routed_source(src) else { continue };
+                    if id == host {
+                        if let Some(reply) = self.audience.receive(body) {
+                            self.send(host, &reply);
+                        }
+                    } else if self.me == host {
+                        if let Some(name) = self.audience.enter(id, body) {
+                            if let Some(kind) = self.transport.route_kind(id) {
+                                self.events.push(MeshEvent::PeerJoined { id, name });
+                                self.events.push(MeshEvent::RouteUp { id, kind });
+                            }
+                        }
+                    }
+                }
                 Some(_) => {
                     if let Some(from) = self.routed_source(src) {
                         self.events.push(MeshEvent::Packet { from, data });
@@ -809,6 +913,9 @@ impl Mesh {
                 if !self.routes.contains_key(&from) {
                     self.transport.set_route(from, Route::Udp(addr));
                     self.routes.insert(from, Route::Udp(addr));
+                    if self.in_game || self.audience.enabled {
+                        self.audience.add(from);
+                    }
                     self.events.push(MeshEvent::PeerJoined { id: from, name: String::new() });
                     self.events.push(MeshEvent::RouteUp { id: from, kind: RouteKind::Direct });
                 }
@@ -874,7 +981,7 @@ impl Mesh {
 /// signaling (`route`), route health, re-punching, relay mirroring and roaming keep running in
 /// game; only GGRS and BYE packets reach GGRS. `Send`, so the lobby thread can hand it over.
 /// The room stays open while the game runs: a device that joins it gets its routes as usual
-/// and shows up in `take_knocks`.
+/// and may watch without interrupting play. Only an accepted seat request reaches `take_knocks`.
 pub struct Link {
     mesh: Mesh,
     departed: Vec<PeerId>,
@@ -883,6 +990,10 @@ pub struct Link {
 }
 
 impl Link {
+    pub fn host_id(&self) -> PeerId {
+        self.mesh.host_id()
+    }
+
     /// Server-less link on fixed UDP routes (no relay, no punching): direct-IP tests and tools.
     pub fn udp(udp: std::net::UdpSocket, me: PeerId, peers: &[(PeerId, SocketAddr)]) -> Link {
         let mut mesh = Mesh::base(Transport::udp(udp, peers), Mode::Fixed, me, false, Instant::now());
@@ -906,8 +1017,7 @@ impl Link {
         std::mem::take(&mut self.departed)
     }
 
-    /// Devices that joined the room since the last call: the route to each is decided, so the
-    /// room screen can take them in.
+    /// Newcomers that answered a live seat offer and can now join via regroup.
     pub fn take_knocks(&mut self) -> Vec<PeerId> {
         std::mem::take(&mut self.knocks)
     }
@@ -953,36 +1063,42 @@ impl ggrs::NonBlockingSocket<PeerId> for Link {
         for ev in self.mesh.poll() {
             let (from, data) = match ev {
                 MeshEvent::Packet { from, data } => (from, data),
-                // Every pair of players was routed before the start, so a route that comes up
-                // now belongs to a device that joined the room during the game.
-                MeshEvent::RouteUp { id, .. } => {
-                    if !self.knocks.contains(&id) {
-                        self.knocks.push(id);
-                    }
+                MeshEvent::PeerLeft { id } => {
+                    self.knocks.retain(|p| *p != id);
                     continue;
                 }
                 _ => continue,
             };
             match Packet::parse(&data) {
-                Some(Packet::Ggrs(body)) => {
+                Some(Packet::Watch(body)) if self.mesh.me == self.mesh.host_id() => {
+                    if self.mesh.audience.reply(from, body, Instant::now()) {
+                        self.knocks.push(from);
+                    }
+                }
+                Some(Packet::Ggrs(body)) if !self.mesh.audience.contains(from) => {
                     if let Ok(m) = bincode::deserialize::<ggrs::Message>(body) {
                         out.push((from, m));
                     }
                 }
                 Some(Packet::Bye) => {
-                    if !self.departed.contains(&from) {
+                    self.knocks.retain(|p| *p != from);
+                    if !self.mesh.audience.contains(from) && !self.departed.contains(&from) {
                         self.departed.push(from);
                     }
                     self.mesh.forget_route(from);
                 }
                 // Not acked here: the host repeats it until the lobby, which owns the CTRL
                 // sequence numbers, has the mesh again and acks it.
-                Some(Packet::Ctrl { json, .. }) if from == PeerId(0) => {
+                Some(Packet::Ctrl { json, .. }) if from == self.mesh.host_id() => {
                     let called = serde_json::from_slice::<Value>(json).is_ok_and(|v| v["t"] == "regroup");
                     self.regroup |= called;
                 }
                 _ => {}
             }
+        }
+        if self.mesh.me == self.mesh.host_id() {
+            let transport = &mut self.mesh.transport;
+            self.mesh.audience.drive(Instant::now(), |id, packet| transport.send(id, packet));
         }
         out
     }
@@ -1029,7 +1145,7 @@ fn connect_room(cfg: &MeshConfig) -> Result<(Ws, String, String), NetError> {
     };
     let name = urlencode(&cfg.nickname);
     let attempt = |code: &str, role: &str| -> Result<(Ws, String), NetError> {
-        let url = format!("{base}/v1/room/{code}?role={role}&name={name}");
+        let url = format!("{base}/v1/room/{code}?role={role}&name={name}&party=1");
         match tungstenite::connect(url.as_str()) {
             Ok((ws, _)) => Ok((ws, url)),
             Err(tungstenite::Error::Http(resp)) => {
@@ -1355,6 +1471,8 @@ mod tests {
                     MeshEvent::Failed(e) => panic!("mesh failed: {e:?}"),
                     MeshEvent::PeerJoined { .. }
                     | MeshEvent::PeerLeft { .. }
+                    | MeshEvent::HostChanged { .. }
+                    | MeshEvent::TransferRefused
                     | MeshEvent::PeerAway { .. }
                     | MeshEvent::PeerBack { .. } => {}
                 }
@@ -1779,6 +1897,49 @@ mod tests {
 
     fn route_texts(texts: &[String], mode: &str) -> Vec<Value> {
         texts.iter().filter_map(|t| serde_json::from_str::<Value>(t).ok()).filter(|v| v["t"] == "route" && v["mode"] == mode).collect()
+    }
+
+    #[test]
+    fn spectator_handover_uses_current_seats_not_last_game_routes() {
+        let player = local_sock();
+        let mut room = fake_room(PeerId(1), PeerId(0), player.local_addr().unwrap(), 0xB0B);
+        let mesh = &mut room.link.mesh;
+        mesh.in_game = false;
+        mesh.set_spectators(Spectators::default());
+        mesh.peer_joined(PeerId(4), "Now playing".into());
+        mesh.audience.add(PeerId(4));
+        mesh.peer_joined(PeerId(5), "Still watching".into());
+        mesh.on_server(&json!({"t":"host","host":1,"handover":{"order":[0,1,1,4]}}));
+        assert!(!mesh.is_viewer(PeerId(4)));
+        assert!(mesh.is_viewer(PeerId(5)));
+        mesh.adopt_route(PeerId(5), Route::Relay);
+        assert!(!mesh.routed().iter().any(|(id, _)| *id == PeerId(5)));
+    }
+    #[test]
+    fn spectator_relay_route_does_not_regroup_until_admitted() {
+        let player = local_sock();
+        let mut host = fake_room(PeerId(0), PeerId(1), player.local_addr().unwrap(), 0xB0B);
+        let mesh = &mut host.link.mesh;
+        mesh.adopt_route(PeerId(5), Route::Relay);
+        mesh.adopt_route(PeerId(4), Route::Relay);
+        mesh.audience.endpoint.broadcast(&[], 0, 0, true);
+        host.poll();
+        assert!(host.link.take_knocks().is_empty());
+        assert_eq!(host.link.mesh.routed(), [(PeerId(1), RouteKind::Direct)]);
+        let mut guest = spectator::Audience::default();
+        let offer = host.out.try_iter().find_map(|msg| match msg {
+            RelayOut::Binary { to: PeerId(5), packet } => Some(packet),
+            _ => None,
+        }).unwrap();
+        let Some(Packet::Watch(body)) = Packet::parse(&offer) else { panic!("expected an offer") };
+        let request = guest.receive(body).unwrap();
+        host._inbound.send((PeerId(5), request.clone())).unwrap();
+        host._inbound.send((PeerId(5), request)).unwrap();
+        host.poll();
+        assert_eq!(host.link.take_knocks(), [PeerId(5)]);
+        let mesh = host.link.into_mesh();
+        assert_eq!(mesh.routed(), [(PeerId(1), RouteKind::Direct), (PeerId(5), RouteKind::Relay)]);
+        assert!(mesh.is_viewer(PeerId(4)));
     }
 
     /// The host gives up on a silent player: the server is told to free the id and the route
