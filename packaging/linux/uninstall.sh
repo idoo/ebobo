@@ -32,6 +32,6 @@ fi
 if [[ -f $dest/.added-to-steam ]]; then
     echo 'In Steam, right-click ebobo and choose Manage → Remove non-Steam game from your library.'
 fi
-rm -f "$dest/ebobo" "$dest/ebobo.png" "$dest/.added-to-steam" "$dest/uninstall.sh"
+rm -f "$dest/ebobo" "$dest/ebobo.png" "$dest/.added-to-steam" "$dest/uninstall.sh" "$dest/LICENSE"
 rmdir --ignore-fail-on-non-empty "$dest"
 echo 'ebobo uninstalled. ROMs, saves and settings were kept.'

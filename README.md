@@ -26,6 +26,8 @@ ebobo then shows up in Steam under Non-Steam. The same line works on other x86_6
 
 Every install updates itself on launch.
 
+The interface follows your system language. In Settings → Language, choose English, Russian, German, Spanish, French, Brazilian Portuguese or Swedish.
+
 ROMs (`.nes`, `.md`, `.gen`, `.smd`, `.bin`, or a `.zip` of one) are found in the `ROMs` and `Downloads` folders of your home folder and in EmuDeck's folders. You can also drop one on the window.
 
 ## Keys
@@ -37,6 +39,16 @@ PlayStation, Xbox and Switch gamepads work over USB or Bluetooth. Settings has a
 In the room, press a button to check which controller responds. Copy the invitation with Ctrl+C or Cmd+C. It includes the server address. Choose Watch on the join screen to follow the game without taking a seat.
 
 The host can change games, name a group to keep its saves separate, or hand the room to another player. During play the host can rewind everyone by five seconds. The pause menu also lets you watch or save the last 30 seconds as an AVI in Pictures.
+
+If your last remote teammate disconnects, the game waits. Press Start or Space to carry on alone. Otherwise, when they return, both screens count down from three.
+
+## Your games
+
+In the library, press Up from the top row to choose a ROM folder, including an SD card. In solo play, hold View/Share and tap R1 to save, or hold View/Share and L1 for 0.6 seconds to load. Loaded the wrong slot? Open the pause menu and undo the load.
+
+Open a game's menu in the library to map controller buttons or export your solo progress. To continue on another machine, use the same game revision and import the progress there. The game itself isn't in the export. Renaming a ROM keeps its saves.
+
+In Settings → Advanced, choose a folder your cloud provider already syncs on both devices. Wait for the provider to finish syncing before switching devices. RetroAchievements is optional, works in solo play and uses softcore mode. Sign in again after restarting ebobo.
 
 ## Building
 

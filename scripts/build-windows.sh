@@ -38,6 +38,7 @@ stage=dist/ebobo-windows
 rm -rf "$stage" dist/ebobo-windows.zip
 mkdir -p "$stage"
 cp dist/windows/ebobo.exe "$stage/ebobo.exe"
+cp LICENSE "$stage/"
 cp README.md "$stage/README.md" 2>/dev/null || true
 (cd dist && COPYFILE_DISABLE=1 zip -q -r -X ebobo-windows.zip ebobo-windows)
 printf '%s\n' dist/ebobo-setup.exe dist/ebobo-windows.zip

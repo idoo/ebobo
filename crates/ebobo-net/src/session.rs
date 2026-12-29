@@ -298,8 +298,12 @@ pub struct NetSession {
     pending: Vec<NetEvent>,
     last_rollback: u32,
     recent: RecentTicks,
-    /// GGRS frame the next `AdvanceFrame` simulates (turbo phase).
+    /// GGRS frame the next `AdvanceFrame` simulates.
     sim_frame: i32,
+    /// The first GGRS frame that actually runs the console. Every earlier
+    /// frame shares a single rollback snapshot, even with online saves off.
+    game_origin: i32,
+    count_in_state: Option<Snapshot>,
     /// GGRS repeats the current save on stalls and twice at frame zero.
     last_snapshot_frame: Option<i32>,
     /// Smoothed RTT per handle; the local one stays empty.
@@ -440,6 +444,8 @@ impl NetSession {
             last_rollback: 0,
             recent: RecentTicks::default(),
             sim_frame: 0,
+            game_origin: 0,
+            count_in_state: None,
             last_snapshot_frame: None,
             rtt: vec![RttEstimator::default(); slots.len()],
             rtt_sampled: None,
@@ -466,6 +472,19 @@ impl NetSession {
         })
     }
 
+    /// Only on a negotiated reconnect, before the first advance. Use the
+    /// shared rollback timeline rather than unsynchronised local wall clocks.
+    pub fn start_countdown(&mut self) {
+        if self.sim_frame == 0 && self.slots.iter().any(|&p| p != self.me) {
+            self.game_origin = (3000.0 / self.frame_ms).round() as i32;
+        }
+    }
+
+    /// The digit for the next tick, or `None` when gameplay has begun.
+    pub fn countdown(&self) -> Option<u8> {
+        (self.sim_frame < self.game_origin).then(|| (3 - 3 * self.sim_frame / self.game_origin) as u8)
+    }
+
     /// Controller indexes this device plays, ascending.
     pub fn local_slots(&self) -> &[usize] {
         &self.locals
@@ -481,6 +500,10 @@ impl NetSession {
     fn mark_gone(&mut self, peer: PeerId) {
         for (handle, gone) in self.gone.iter_mut().enumerate() {
             *gone |= self.slots[handle] == peer;
+        }
+        // Nobody left to count in. A host continuing alone can play at once.
+        if self.sim_frame < self.game_origin && self.slots.iter().zip(&self.gone).all(|(&p, &gone)| p == self.me || gone) {
+            self.game_origin = self.sim_frame;
         }
     }
 
@@ -520,7 +543,7 @@ impl NetSession {
     }
 
     fn persist_frame(&self, frame: i32) -> bool {
-        self.save_policy != SavePolicy::Off && frame > 0 && frame % CHECKPOINT_EVERY == 0
+        self.save_policy != SavePolicy::Off && frame > self.game_origin && (frame - self.game_origin) % CHECKPOINT_EVERY == 0
     }
 
     fn confirm_checkpoints(&mut self, through: i32) {
@@ -561,6 +584,9 @@ impl NetSession {
         }
         let from = self.final_through;
         self.final_through = through;
+        if self.count_in_state.is_some() && through >= self.game_origin - 1 {
+            self.count_in_state = None;
+        }
         let saved = self.saves.iter().filter(|s| s.frame > from && s.frame <= through);
         let loaded = self.loads.iter().filter(|l| l.0 <= through);
         let mut events: Vec<(i32, NetEvent)> = saved
@@ -646,8 +672,9 @@ impl NetSession {
     /// lost: when GGRS does not take this call's input, they are kept for the next one it
     /// takes. So pass each request once, whatever the outcome.
     pub fn advance(&mut self, console: &mut Console, local_inputs: &[u32]) -> Result<FrameOutcome, NetError> {
-        let seat = |i: usize| local_inputs.get(i).copied().unwrap_or(0);
-        self.carry |= (0..self.locals.len()).fold(0, |all, i| all | seat(i)) & ONE_FRAME_BITS;
+        let counting = self.sim_frame < self.game_origin;
+        let seat = |i: usize| if counting { 0 } else { local_inputs.get(i).copied().unwrap_or(0) };
+        self.carry |= local_inputs.iter().take(self.locals.len()).fold(0, |all, word| all | word) & ONE_FRAME_BITS;
         if !self.is_running() {
             self.poll();
             return Ok(FrameOutcome::default());
@@ -662,7 +689,7 @@ impl NetSession {
         }
         // The first local player's word, the one that may carry one-frame bits.
         let mut word = seat(0) & !ONE_FRAME_BITS;
-        if taken {
+        if taken && !counting {
             word |= std::mem::take(&mut self.carry);
         }
         for (i, &handle) in self.locals.iter().enumerate() {
@@ -692,13 +719,23 @@ impl NetSession {
                     if frame == self.probe.0 {
                         self.probe.1 = Some(checksum.unwrap_or_else(|| console.state_hash()));
                     }
-                    cell.save(frame, Some(console.snapshot()), checksum.map(u128::from));
+                    let state = if frame < self.game_origin {
+                        self.count_in_state.get_or_insert_with(|| console.snapshot());
+                        None
+                    } else {
+                        Some(console.snapshot())
+                    };
+                    cell.save(frame, state, checksum.map(u128::from));
                     self.last_snapshot_frame = Some(frame);
                     self.sim_frame = frame;
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
-                    let snapshot = cell.data().expect("ggrs asked to load a state it never saved");
-                    console.restore(&snapshot);
+                    if frame < self.game_origin {
+                        console.restore(self.count_in_state.as_ref().expect("countdown rollback state"));
+                    } else {
+                        let snapshot = cell.data().expect("ggrs asked to load a state it never saved");
+                        console.restore(&snapshot);
+                    }
                     self.last_snapshot_frame = None;
                     self.sim_frame = frame;
                     // What was recorded for the frames about to be re-simulated is void.
@@ -710,6 +747,13 @@ impl NetSession {
                 }
                 GgrsRequest::AdvanceFrame { inputs } => {
                     let frame = self.sim_frame;
+                    let game_frame = frame - self.game_origin;
+                    if game_frame < 0 {
+                        // This includes re-simulation across the end of the count-in.
+                        seen += 1;
+                        self.sim_frame += 1;
+                        continue;
+                    }
                     // Turbo is an NES feature; other systems ignore the turbo bits.
                     let turbo = console.system() == System::Nes;
                     let mut pads = [0u16; 4];
@@ -722,7 +766,7 @@ impl NetSession {
                         if status == InputStatus::Disconnected {
                             continue;
                         }
-                        pads[slot] = if turbo { expand_turbo(input, frame) } else { (input & INPUT_PAD) as u16 };
+                        pads[slot] = if turbo { expand_turbo(input, game_frame) } else { (input & INPUT_PAD) as u16 };
                         reset |= input & INPUT_RESET != 0;
                         // A save or load from a player the room's setting does not let save
                         // is ignored, the same on every peer.
@@ -748,7 +792,7 @@ impl NetSession {
                     if let Some(slot) = saver {
                         self.saves.push(SaveRecord { frame, slot, state: console.snapshot() });
                     }
-                    if (self.me == self.host && frame % self.history_step == 0) || self.persist_frame(frame) {
+                    if (self.me == self.host && game_frame % self.history_step == 0) || self.persist_frame(frame) {
                         self.checkpoint_pending.push_back((frame, console.snapshot()));
                     }
                     if let Some(slot) = loader {
@@ -773,6 +817,9 @@ impl NetSession {
         }
         self.last_rollback = resimulated as u32;
         self.finalize();
+        if counting {
+            return Ok(FrameOutcome::default());
+        }
         // Delay changes go after `advance_frame`, never between it and `add_local_input`, and
         // only on a frame whose input GGRS took, so the input queue has a new input since the
         // last change (two increases without one would send overlapping fill frames). An input

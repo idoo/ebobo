@@ -14,7 +14,14 @@ fontdue = "0.9"
 jpeg-encoder = "0.6"
 jpeg-decoder = { version = "0.3", default-features = false }
 directories = "6"
+tempfile = { version = "3.23", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 sha2 = "0.11"
+# Share ebobo-net's TLS stack (ring + WebPKI); no second provider or system SSL.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+
+[build-dependencies]
+cc = "1"

@@ -211,7 +211,8 @@ impl Font {
     fn rasterize(&self, ch: char) -> Option<Mask> {
         let index = self.font.lookup_glyph_index(ch);
         if index == 0 && ch != '\0' {
-            return None;
+            // Press Start 2P has ß but not its wider capital, ẞ.
+            return (ch == 'ẞ').then_some([0x7e, 0xc6, 0xcc, 0xdc, 0xc6, 0xc6, 0xdc, 0]);
         }
         let (m, cov) = self.font.rasterize_indexed(index, CELL as f32);
         let mut mask = [0u8; 8];
@@ -368,6 +369,58 @@ mod tests {
         assert_eq!(font.mask('\u{2603}'), font.mask('?'));
         // Cell contents never spill into the neighbouring rows.
         assert_eq!(lit(&c, 0, 0, 8) + lit(&c, 8, 16, 8), 0);
+    }
+
+    const WESTERN_LATIN: [&str; 7] = [
+        "AÀÁÂÃÄÅÆ CÇ NÑ",
+        "aàáâãäåæ cç nñ",
+        "EÈÉÊË IÌÍÎÏ YÝŸ",
+        "eèéêë iìíîï yýÿ",
+        "OÒÓÔÕÖŒ UÙÚÛÜ",
+        "oòóôõöœ uùúûü",
+        "Bẞ ß ¡! ¿? «» ’",
+    ];
+
+    #[test]
+    fn canvas_font_preserves_western_latin_marks() {
+        let mut font = Font::new();
+        for row in WESTERN_LATIN {
+            // At 8 px a clipped accent could turn two different letters into the same mask.
+            let mut seen = HashMap::new();
+            for ch in row.chars().filter(|&ch| ch != ' ') {
+                let mask = font.mask(ch);
+                assert_ne!(mask, [0; 8], "empty glyph: {ch}");
+                if ch != '?' {
+                    assert_ne!(mask, font.mask('?'), "missing glyph: {ch}");
+                }
+                if let Some(other) = seen.insert(mask, ch) {
+                    panic!("{ch} looks identical to {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn canvas_font_western_latin_snapshot() {
+        let mut c = Canvas::new();
+        c.clear([0x14, 0x13, 0x1A, 255]);
+        let mut font = Font::new();
+        let white = [255; 4];
+        for (i, row) in WESTERN_LATIN.iter().enumerate() {
+            font.draw_centered(&mut c, 12 + i as i32 * 22, row, white, 2);
+        }
+        let samples = [
+            "¿Español? ¡Sí!",
+            "Français · Cœur · Écran",
+            "Größe · Zurück",
+            "Português · Opções",
+            "Ångra · Ändra · Öppna",
+        ];
+        for (i, row) in samples.iter().enumerate() {
+            font.draw_centered(&mut c, 168 + i as i32 * 13, row, white, 1);
+        }
+        write_png("/tmp/ebobo-font-western-latin.png", W, H, &c.px);
     }
 
     #[test]

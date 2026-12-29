@@ -12,8 +12,8 @@ Phases (each a fresh set of processes):
   R  a guest quits a running game and joins again with the same code: the game continues
   K  a guest's ebobo is killed mid-game (no goodbye) and another device joins seconds later:
      the host does not wait for the dead one and plays on with the newcomer
-  L  the same, but the newcomer joins after the game gave the dead player up (20 s): the
-     host played on alone meanwhile
+  L  the same, but after the disconnect timeout (20 s): the host freezes the game until
+     the replacement joins and both devices count down together
   H  saves for the host only: the host's save counts, the guest's does not
   O  saves off: nobody's save counts and no file is written
 A phase passes when every process ran its games, exited with 0, and the processes of the last
@@ -162,9 +162,11 @@ def phase_return(binary, base, rom):
     if not h.wait_for(r"frame 300 hash", 40):
         return finish([h, g1], 100) + ["the two-player game did not run"]
     g1.p.wait(timeout=60 * SLOW)
+    waiting = h.wait_for(r"ebobo: waiting for player frame (\d+)", 8)
     time.sleep(3)
     back = Proc(binary, base, "g1", ["--join", code, "--name", "G1"], 40)
     problems = finish([h, back], 140)
+    check_return(h, back, waiting, problems)
     if len(h.games()) != 2:
         problems.append(f"host played {len(h.games())} games, expected 2 (its last frame: {h.shot})")
     last = back.games()[-1] if back.games() else None
@@ -172,6 +174,18 @@ def phase_return(binary, base, rom):
         problems.append(f"the returning player did not continue the host's game (its last frame: {back.shot})")
     same_hashes([h, back], problems)
     return problems
+
+
+def check_return(host, guest, waiting, problems):
+    if not waiting:
+        problems.append("host did not pause after losing its last guest")
+    else:
+        during_wait = host.text().split("ebobo: waiting for player frame ", 1)[1].split("ebobo: back to the room", 1)[0]
+        if re.search(r"ebobo: frame \d+ hash", during_wait):
+            problems.append("host advanced while waiting for a replacement")
+    for pr in (host, guest):
+        if "ebobo: countdown started" not in pr.text():
+            problems.append(f"{pr.tag}: no synchronized countdown on return")
 
 
 def phase_killed(binary, base, rom, gap):
@@ -184,13 +198,22 @@ def phase_killed(binary, base, rom, gap):
     g1.p.kill()
     # Real seconds: the game gives a silent player up after 20 of them.
     time.sleep(gap)
+    waiting = h.wait_for(r"ebobo: waiting for player frame (\d+)", 8) if gap > 20 else None
     g2 = Proc(binary, base, "g2", ["--join", code, "--name", "G2"], 45)
     problems = finish([h, g2], 140)
+    if gap > 20:
+        check_return(h, g2, waiting, problems)
     if len(h.games()) != 2:
         problems.append(f"host played {len(h.games())} games, expected 2 (its last frame: {h.shot})")
+    # After the host drops a timed-out device the server can reuse its ID.
+    # Check who actually received the seat, not which free ID was allocated.
+    newcomer = re.search(r"game started slots=.*? me=PeerId\((\d+)\)", g2.text())
+    if not newcomer or int(newcomer[1]) == 0:
+        return problems + ["no distinct guest ID for the replacement"]
+    expected = [0, int(newcomer[1])]
     for pr in (h, g2):
         last = pr.games()[-1] if pr.games() else None
-        if not last or sorted(set(last["slots"])) != [0, 2]:
+        if not last or last["slots"] != expected:
             problems.append(f"{pr.tag}: the last game has controllers {last and last['slots']}, expected the host and the newcomer")
         elif not last["resumed"]:
             problems.append(f"{pr.tag}: the game did not continue from the host's state")

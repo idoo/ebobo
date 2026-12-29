@@ -32,6 +32,7 @@ const ROW0: i32 = TOP + 3;
 /// Character rows, lowercase; shift gives `char::to_uppercase`.
 const LATIN: [&str; 4] = ["1234567890-_", "qwertyuiop[]", "asdfghjkl:/", "zxcvbnm.,!?"];
 const CYRILLIC: [&str; 4] = ["1234567890-_", "йцукенгшщзхъ", "фывапролджэ", "ячсмитьбюё.,"];
+const SYMBOLS: [&str; 4] = ["1234567890-_", "!@#$%^&*()+=", "[]{}\\|;:'\"`~", ",.<>/?"];
 
 /// What the field accepts; keys that cannot produce an allowed character are dimmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +43,10 @@ pub enum Charset {
     Address,
     /// Letters, digits, `: / . - _`.
     Url,
-    /// Any printable character; the only charset with the Latin/Cyrillic switch.
+    /// Any printable character, with a Latin/Cyrillic switch.
     Nickname,
+    /// As above, with an additional symbol page for password punctuation.
+    Password,
 }
 
 impl Charset {
@@ -52,7 +55,7 @@ impl Charset {
             Charset::RoomCode => c.is_ascii() && CODE_ALPHABET.contains(&(c as u8)),
             Charset::Address => c.is_ascii_alphanumeric() || ".:-[]".contains(c),
             Charset::Url => c.is_ascii_alphanumeric() || ":/._-".contains(c),
-            Charset::Nickname => !c.is_control(),
+            Charset::Nickname | Charset::Password => !c.is_control(),
         }
     }
 }
@@ -81,6 +84,7 @@ pub enum OskOutput {
 pub enum Layout {
     Latin,
     Cyrillic,
+    Symbols,
 }
 
 /// Off → one capital → caps lock → off.
@@ -137,6 +141,7 @@ fn build_keys(layout: Layout, layout_key: bool) -> Vec<Key> {
     let rows = match layout {
         Layout::Latin => LATIN,
         Layout::Cyrillic => CYRILLIC,
+        Layout::Symbols => SYMBOLS,
     };
     let mut keys = Vec::with_capacity(52);
     let rect = |x: i32, row: usize, units: i32| KeyRect { x, y: ROW0 + row as i32 * (KEY_H + GAP), w: units * UNIT - GAP, h: KEY_H };
@@ -177,7 +182,7 @@ impl Osk {
             charset,
             layout: Layout::Latin,
             shift: Shift::Off,
-            keys: build_keys(Layout::Latin, charset == Charset::Nickname),
+            keys: build_keys(Layout::Latin, matches!(charset, Charset::Nickname | Charset::Password)),
             cursor: 0,
             pressed: None,
         };
@@ -329,12 +334,13 @@ impl Osk {
     }
 
     fn switch_layout(&mut self) {
-        if self.charset != Charset::Nickname {
+        if !matches!(self.charset, Charset::Nickname | Charset::Password) {
             return;
         }
         let cur = self.keys[self.cursor];
         self.layout = match self.layout {
-            Layout::Latin => Layout::Cyrillic,
+            Layout::Latin if self.charset == Charset::Password => Layout::Symbols,
+            Layout::Latin | Layout::Symbols => Layout::Cyrillic,
             Layout::Cyrillic => Layout::Latin,
         };
         self.keys = build_keys(self.layout, true);
@@ -383,7 +389,8 @@ impl Osk {
                 KeyKind::Done => label(c, f, r, "OK", ink),
                 KeyKind::Layout => {
                     let target = match self.layout {
-                        Layout::Latin => "АБВ",
+                        Layout::Latin if self.charset == Charset::Password => "#+=",
+                        Layout::Latin | Layout::Symbols => "АБВ",
                         Layout::Cyrillic => "ABC",
                     };
                     label(c, f, r, target, if held { ink } else { SEC });
@@ -454,9 +461,9 @@ mod tests {
 
     #[test]
     fn osk_geometry_fits_bottom_of_canvas() {
-        for cs in [Charset::RoomCode, Charset::Address, Charset::Url, Charset::Nickname] {
+        for cs in [Charset::RoomCode, Charset::Address, Charset::Url, Charset::Nickname, Charset::Password] {
             let mut osk = Osk::new(cs);
-            for _ in 0..2 {
+            for _ in 0..3 {
                 for k in &osk.keys {
                     assert!(k.rect.h >= 18 && k.rect.y >= TOP && k.rect.y + k.rect.h < H as i32);
                     assert!(k.rect.x >= 1 && k.rect.x + k.rect.w < W as i32);
@@ -464,7 +471,7 @@ mod tests {
                 osk.nav(OskNav::Layout);
             }
             assert!(H as i32 - TOP <= 110);
-            assert_eq!(osk.keys.iter().any(|k| k.kind == KeyKind::Layout), cs == Charset::Nickname);
+            assert_eq!(osk.keys.iter().any(|k| k.kind == KeyKind::Layout), matches!(cs, Charset::Nickname | Charset::Password));
         }
     }
 

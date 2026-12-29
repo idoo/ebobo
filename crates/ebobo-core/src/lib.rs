@@ -210,6 +210,11 @@ impl Nes {
         self.bus.peek(addr)
     }
 
+    /// Like `peek`, but distinguish unmapped addresses from actual memory.
+    pub fn peek_mapped(&self, addr: u16) -> Option<u8> {
+        self.bus.peek_mapped(addr)
+    }
+
     /// Debugging: CPU registers before the next instruction.
     pub fn cpu_state(&self) -> CpuState {
         let c = &self.cpu;
@@ -247,6 +252,18 @@ impl Nes {
 
     /// Loads a [`Nes::save_state`] blob. On any error the running machine is left unchanged.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let (cpu, bus) = Self::decode_state(bytes, self.info.crc32, Some(self.info.region))?;
+        self.bus.load_state(bus).map_err(|_| StateError::Corrupt)?;
+        self.cpu = cpu;
+        Ok(())
+    }
+
+    /// Check a portable save without installing it. A cartridge can have either timing.
+    pub fn validate_state(bytes: &[u8], crc32: u32) -> Result<(), StateError> {
+        Self::decode_state(bytes, crc32, None).map(drop)
+    }
+
+    fn decode_state(bytes: &[u8], crc32: u32, region: Option<Region>) -> Result<(cpu::Cpu, bus::BusState), StateError> {
         if bytes.len() < 4 || &bytes[..4] != STATE_MAGIC {
             return Err(StateError::BadMagic);
         }
@@ -258,15 +275,10 @@ impl Nes {
             return Err(StateError::Version(version));
         }
         let crc = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-        if crc != self.info.crc32 || bytes[10] != region_byte(self.info.region) {
+        if crc != crc32 || bytes[10] > 1 || region.is_some_and(|r| bytes[10] != region_byte(r)) {
             return Err(StateError::WrongRom);
         }
-        let (cpu, bus): (cpu::Cpu, bus::BusState) = state_options()
-            .deserialize(&bytes[STATE_HEADER..])
-            .map_err(|_| StateError::Corrupt)?;
-        self.bus.load_state(bus).map_err(|_| StateError::Corrupt)?;
-        self.cpu = cpu;
-        Ok(())
+        state_options().deserialize(&bytes[STATE_HEADER..]).map_err(|_| StateError::Corrupt)
     }
 }
 

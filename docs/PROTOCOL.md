@@ -387,6 +387,13 @@ the same connections:
 5. The host starts with the game's state as `resume` (`kind` `last`): STATE_CHUNK and `start`
    with `state` as for any start from a saved game.
 
+If the last remote player disconnects, the host freezes the console but continues polling
+the room. The host can keep playing alone. A guest advertises `"countdown":true` in `ready`.
+When resuming from the frozen state, the host sends `"countdown":true` in `start` only if
+every seated guest supports it. For the first three seconds of GGRS frames (150 PAL, 180 NTSC)
+the peers exchange neutral inputs without advancing the console. The countdown follows
+session frames, not each device's clock. Ordinary starts and momentary interruptions skip it.
+
 ## 5. Game (GGRS)
 
 GGRS is vendored in `vendor/ggrs` from upstream revision `25bd998` (0.13.0 plus fixes; its input

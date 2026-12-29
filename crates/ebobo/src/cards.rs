@@ -12,6 +12,7 @@
 //! match cards.update(&input, &games, &mut shelf, now_unix, dt) {
 //!     Some(Action::Start(i)) => start games[i] (and `shelf.played(games[i].key, now_unix)`),
 //!     Some(Action::Rescan) => rescan the folders,
+//!     Some(Action::Folders) => choose the folders to scan,
 //!     Some(Action::Back) => leave the screen,
 //!     Some(Action::EditSearch) => open the text field with `cards.search()`, later `cards.set_search(text)`,
 //!     Some(Action::Menu(i)) => open the menu of games[i] (favourite, rename, hide, delete),
@@ -86,6 +87,7 @@ pub struct Game<'a> {
 pub enum Action {
     Start(usize),
     Rescan,
+    Folders,
     Back,
     /// Open the text field with `Cards::search()`; give the result to `Cards::set_search`.
     EditSearch,
@@ -128,6 +130,8 @@ const VIEW_H: i32 = VIEW_BOTTOM - VIEW_TOP;
 /// The selected tile is lifted 2 px and framed 2 px: it may draw from here.
 const FRAME_TOP: i32 = VIEW_TOP - 4;
 const TITLE_Y: i32 = 4;
+const FOLDERS_X: i32 = 142;
+const FOLDERS_W: i32 = 72;
 const CHIP_Y: i32 = 16;
 const CHIP_H: i32 = 12;
 const NAME_Y: i32 = 196;
@@ -192,6 +196,9 @@ pub struct Cards {
     search: String,
     /// Indices into the games, in display order.
     view: Vec<usize>,
+    /// Up from the top row moves to the header; the grid remembers where Down returns.
+    folders: bool,
+    folder_press: bool,
     /// The Rescan tile follows the games (unfiltered, unsearched list only).
     rescan: bool,
     /// Selected position: `0..view.len()` a game, `view.len()` the Rescan tile.
@@ -246,6 +253,8 @@ impl Cards {
             filter: Filter::All,
             search: String::new(),
             view: Vec::new(),
+            folders: false,
+            folder_press: false,
             rescan: true,
             sel: 0,
             sel_key: None,
@@ -295,6 +304,14 @@ impl Cards {
         self.view.get(self.sel).copied()
     }
 
+    pub fn folders_focused(&self) -> bool {
+        self.folders
+    }
+
+    fn folder_at(&self, x: i32, y: i32) -> bool {
+        self.search.is_empty() && (FOLDERS_X..FOLDERS_X + FOLDERS_W).contains(&x) && (0..15).contains(&y)
+    }
+
     pub fn rescan_selected(&self) -> bool {
         self.rescan && self.sel == self.view.len()
     }
@@ -322,6 +339,10 @@ impl Cards {
             self.search.pop();
             self.search_changed();
         } else if nav.back {
+            if self.folders {
+                self.folders = false;
+                return None;
+            }
             if self.search.is_empty() {
                 return Some(Action::Back);
             }
@@ -341,21 +362,36 @@ impl Cards {
         }
         self.sync(games, shelf);
 
-        if nav.fav {
+        if !self.search.is_empty() || nav.prev_tab || nav.next_tab || nav.search {
+            self.folders = false;
+        }
+        if nav.up && self.search.is_empty() && self.sel < COLS {
+            self.folders = true;
+        }
+        if self.folders {
+            if nav.confirm || nav.options {
+                self.folders = false;
+                return Some(Action::Folders);
+            }
+            if nav.down {
+                self.folders = false;
+                return None;
+            }
+        }
+
+        if nav.fav && !self.folders {
             if let Some(&i) = self.view.get(self.sel) {
                 shelf.toggle_favourite(games[i].key);
                 self.sync(games, shelf);
             }
         }
         if nav.options && !typed_space {
-            if let Some(&i) = self.view.get(self.sel) {
-                action = Some(Action::Menu(i));
-            }
+            action = Some(self.view.get(self.sel).map_or(Action::Folders, |&i| Action::Menu(i)));
         }
 
         // The grid.
         let n = self.entries();
-        if n > 0 {
+        if !self.folders && n > 0 {
             let before = self.sel;
             if nav.left && self.sel > 0 {
                 self.sel -= 1;
@@ -383,6 +419,12 @@ impl Cards {
             match *event {
                 PointerEvent::Down(Some((x, y))) => {
                     self.press = None;
+                    // The footer's Confirm hint must activate the focused header, not the
+                    // game underneath it. Only a press in the grid/chips moves focus.
+                    if (CHIP_Y - 1..VIEW_BOTTOM).contains(&y) {
+                        self.folders = false;
+                    }
+                    self.folder_press = self.folder_at(x, y);
                     if let Some(filter) = self.chip_at(x, y) {
                         self.set_filter(filter);
                         self.sync(games, shelf);
@@ -407,6 +449,10 @@ impl Cards {
                     }
                 }
                 PointerEvent::Up(at) => {
+                    if std::mem::take(&mut self.folder_press) && at.is_some_and(|(x, y)| self.folder_at(x, y)) {
+                        self.folders = false;
+                        action = Some(Action::Folders);
+                    }
                     if let Some(press) = self.press.take().filter(|p| !p.drag && !p.menu) {
                         let same = at.is_some_and(|(x, y)| press.tile.is_some() && self.tile_at(x, y) == press.tile);
                         if same {
@@ -422,6 +468,7 @@ impl Cards {
                     self.scroll_target(to);
                 }
                 PointerEvent::Secondary(Some((x, y))) => {
+                    self.folders = false;
                     if let Some((pos, &i)) = self.tile_at(x, y).and_then(|pos| Some((pos, self.view.get(pos)?))) {
                         self.press = None;
                         self.sel = pos;
@@ -481,6 +528,12 @@ impl Cards {
             // Under the Hidden filter the line names it: its chip is only an icon.
             let title = if self.filter == Filter::Hidden { lang.tr(S::FilterHidden) } else { title };
             f.draw(c, 24, TITLE_Y, title, WHITE, 1);
+            let label = lang.tr(S::Folders);
+            let ink = if self.folders || self.folder_press { ACCENT } else { PANEL };
+            c.fill_rect(FOLDERS_X, 2, FOLDERS_W, 12, ink);
+            let x = FOLDERS_X + (FOLDERS_W - 10 - f.width(label, 1)) / 2;
+            icon(c, x, 6, &[8, 28, 62, 127], 7, (0, 15), WHITE);
+            f.draw(c, x + 10, TITLE_Y, label, WHITE, 1);
         } else {
             if self.search_lang != Some(lang) {
                 self.search_lang = Some(lang);
@@ -561,6 +614,10 @@ impl Cards {
         }
 
         // Detail lines.
+        if self.folders {
+            f.draw(c, 8, NAME_Y, lang.tr(S::RomFolders), WHITE, 1);
+            return;
+        }
         self.detail(games, shelf, art, lang, now);
         let fav = self.view.get(self.sel).is_some_and(|&i| shelf.is_favourite(games[i].key));
         f.draw(c, 8, NAME_Y, window(&self.name_line, self.name_offset(), NAME_CHARS), WHITE, 1);
@@ -724,7 +781,7 @@ impl Cards {
     /// Draws the tile at grid position `pos`, asks for its picture, and frames it when selected.
     #[allow(clippy::too_many_arguments)]
     fn tile(&mut self, c: &mut Canvas, f: &mut Font, games: &[Game], shelf: &Shelf, art: &mut Art, pos: usize, scroll: i32) {
-        let selected = pos == self.sel;
+        let selected = pos == self.sel && !self.folders;
         let x = GRID_X + (pos % COLS) as i32 * COL_STEP;
         let lift = if selected { 2 } else { 0 };
         let y = VIEW_TOP + (pos / COLS) as i32 * ROW_STEP - scroll - lift;
@@ -939,7 +996,7 @@ fn window(text: &str, from: usize, len: usize) -> &str {
 }
 
 /// Year, month, day (UTC) of a Unix time.
-fn date(unix: u64) -> (u64, u64, u64) {
+pub(crate) fn date(unix: u64) -> (u64, u64, u64) {
     // Days since 1970-01-01 to a civil date (the usual era arithmetic, eras of 400 years).
     let days = unix / 86_400 + 719_468;
     let (era, day_of_era) = (days / 146_097, days % 146_097);
@@ -1041,7 +1098,9 @@ mod tests {
         step(&mut cards, &games, &mut shelf, |i| i.nav.left = true);
         assert_eq!(cards.sel, 0, "left at the very first tile stays");
         step(&mut cards, &games, &mut shelf, |i| i.nav.up = true);
-        assert_eq!(cards.sel, 0, "up from the top row stays");
+        assert!(cards.folders_focused());
+        step(&mut cards, &games, &mut shelf, |i| i.nav.down = true);
+        assert_eq!(cards.selected(), Some(0), "down from the header restores the tile");
         for _ in 0..4 {
             step(&mut cards, &games, &mut shelf, |i| i.nav.right = true);
         }

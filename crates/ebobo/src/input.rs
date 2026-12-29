@@ -18,6 +18,8 @@ use sdl2::keyboard::{Mod, Scancode};
 use sdl2::mouse::MouseButton;
 use sdl2::{GameControllerSubsystem, JoystickSubsystem};
 
+use crate::app::remap::{Layout, Profile};
+
 /// Menu navigation, edge-triggered. Directions auto-repeat while held (400 ms delay, then
 /// every 80 ms). Keyboard: arrows, Enter = confirm, Esc/Backspace = back. Gamepad: D-pad or
 /// left stick, South (A on Xbox/Deck, Cross on PlayStation) = confirm, East (B / Circle) = back.
@@ -64,7 +66,7 @@ pub enum PointerEvent {
     Secondary(Option<(i32, i32)>),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct InputFrame {
     /// Pad bits per seat that are plainly held (never turbo presses), 16 bits wide, of the
     /// system set with `Input::set_system`: NES bits (`ebobo_console::nes::pad`) in the low
@@ -72,7 +74,7 @@ pub struct InputFrame {
     /// with the gamepad in seat 1, [1..4] = the gamepads in seats 2-4. A gamepad without a seat
     /// feeds nothing; it takes the lowest free seat the first time it presses a game button
     /// (a turbo button counts) while seating is on (`set_seating`).
-    /// Opposite face buttons do the same: South and North = NES A, West and East = NES B
+    /// Default mapping before game-specific overrides: South and North = NES A, West and East = NES B
     /// (Nintendo pads: East and West = A, South and North = B, so the printed A and B match).
     /// Back/Share = Select, Start/Options = Start, D-pad and left stick = D-pad. Keyboard:
     /// arrows, X = A, Z = B, Enter = Start, Right Shift = Select.
@@ -81,10 +83,10 @@ pub struct InputFrame {
     /// Start, Back/Share = Mode, D-pad and left stick = D-pad. Keyboard: arrows, Z X C = A B C,
     /// A S D = X Y Z, Enter = Start, Right Shift = Mode.
     /// Back+Start (Select+Start, Mode+Start) held together are hidden from the game: that is
-    /// the menu hold.
+    /// the menu hold. In solo Back is a modifier; a plain tap sends Select/Mode on release.
     pub pads: [u16; 4],
     /// NES only (always zero on the Mega Drive, whose shoulders are buttons).
-    /// Per seat, the `pad::A` / `pad::B` bits whose turbo button is held: left shoulder =
+    /// Per seat, the `pad::A` / `pad::B` bits whose turbo button is held: by default left shoulder =
     /// turbo B, right shoulder = turbo A; keyboard (seat 1) S = turbo A, A = turbo B. Held
     /// state, not presses: solo expands it with `solo_pads`, netplay sends it as held bits
     /// that every peer expands from the simulated frame number.
@@ -111,8 +113,11 @@ pub struct InputFrame {
     /// F11, Alt+Enter, Cmd+Ctrl+F.
     pub fullscreen: bool,
     /// F5 / F7: quick save and load in solo, save / load for everyone in netplay.
+    /// In solo only: Back+R1 saves, holding Back+L1 for 600 ms loads.
     pub save_state: bool,
     pub load_state: bool,
+    /// Progress of a solo load hold, 0 when inactive.
+    pub load_hold: f32,
     /// Rewind held: Backspace (only while no text field has focus) or Left Trigger / L2.
     pub rewind: bool,
     /// Fast-forward held: Tab or Right Trigger / R2.
@@ -144,6 +149,13 @@ pub struct InputFrame {
     pub mouse_moved: bool,
     /// Gamepad buttons the on-screen keyboard uses.
     pub pad: PadPress,
+}
+
+// Keyboard and clipboard input can contain passwords.
+impl std::fmt::Debug for InputFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputFrame").field("nav", &self.nav).field("pads", &self.pads).finish_non_exhaustive()
+    }
 }
 
 impl InputFrame {
@@ -288,48 +300,41 @@ fn pad_hotkeys(b: &PadButtons) -> (bool, bool, bool) {
     (b.lt >= TRIGGER_THRESHOLD, b.rt >= TRIGGER_THRESHOLD, b.back && b.north)
 }
 
-/// The game does not see the buttons of the Back+North screenshot combo while both are held.
-fn mask_shot_combo(b: &PadButtons) -> PadButtons {
-    if b.back && b.north {
-        // Back+Start remains a menu hold even when North is down too.
-        PadButtons { back: false, north: false, start: false, ..*b }
-    } else {
-        *b
+/// Continue alone consumes physical Start through release. Keep this per device:
+/// another player can press Start even while the first one holds it.
+#[derive(Default)]
+struct ResumeGuard(bool);
+
+impl ResumeGuard {
+    fn consume(&mut self, waiting: bool, held: bool) -> bool {
+        self.0 = held && (waiting || self.0);
+        self.0
+    }
+
+    fn keyboard(&mut self, waiting: bool, system: System, pressed: impl Fn(Scancode) -> bool) -> (u16, u8) {
+        let held = pressed(Scancode::Return);
+        let start = !self.consume(waiting, held) && held;
+        key_bits(system, |sc| if sc == Scancode::Return { start } else { pressed(sc) })
+    }
+
+    fn pad(&mut self, waiting: bool, b: &mut PadButtons) {
+        // Leave the entire Back+Start chord for game_bits to mask.
+        if self.consume(waiting, b.start) && !b.back {
+            b.start = false;
+        }
     }
 }
 
-/// Positional gamepad → (held NES bits, turbo bits). Opposite face buttons do the same, so any
-/// two neighbouring ones are B + A: South and North = A, West and East = B; on Nintendo pads
-/// East and West = A, South and North = B (the printed A and B). Shoulders are turbo B (left)
-/// and turbo A (right): they set `pad::B` / `pad::A` in the turbo bits only.
-fn pad_bits(b: &PadButtons, kind: PadKind) -> (u8, u8) {
-    let (nes_a, nes_b) = match kind {
-        PadKind::Nintendo => (b.east || b.west, b.south || b.north),
-        _ => (b.south || b.north, b.west || b.east),
-    };
+/// Mask physical menu and screenshot chords before mapping. Two *other* buttons
+/// mapped to Start and Select together are still ordinary gameplay input.
+fn game_bits(layout: &Layout, b: &PadButtons, kind: PadKind) -> (u16, u8) {
     let (up, down, left, right) = b.dirs();
-    let mut bits = 0;
-    let mut set = |on: bool, bit: u8| {
-        if on {
-            bits |= bit;
-        }
-    };
-    set(nes_b, pad::B);
-    set(nes_a, pad::A);
-    let mut turbo = 0;
-    if b.l1 {
-        turbo |= pad::B;
-    }
-    if b.r1 {
-        turbo |= pad::A;
-    }
-    set(b.back, pad::SELECT);
-    set(b.start, pad::START);
-    set(up, pad::UP);
-    set(down, pad::DOWN);
-    set(left, pad::LEFT);
-    set(right, pad::RIGHT);
-    (bits, turbo)
+    let shot = b.back && b.north;
+    let menu = b.back && b.start;
+    layout.bits(kind, [
+        b.south, b.east, b.west, b.north && !shot, b.l1, b.r1,
+        b.back && !shot && !menu, b.start && !menu, up, down, left, right,
+    ])
 }
 
 /// Keyboard → (held NES bits, turbo bits): arrows, X = A, Z = B, Enter = Start,
@@ -361,28 +366,6 @@ fn keyboard_bits(pressed: impl Fn(Scancode) -> bool) -> (u8, u8) {
     (bits, turbo)
 }
 
-/// Positional gamepad → held Mega Drive bits, the same on every kind of pad: West = A,
-/// South = B, East = C, North = Y, left shoulder = X, right shoulder = Z, Start = Start,
-/// Back = Mode, D-pad and left stick = directions.
-fn md_pad_bits(b: &PadButtons) -> u16 {
-    let (up, down, left, right) = b.dirs();
-    let map = [
-        (up, md_pad::UP),
-        (down, md_pad::DOWN),
-        (left, md_pad::LEFT),
-        (right, md_pad::RIGHT),
-        (b.west, md_pad::A),
-        (b.south, md_pad::B),
-        (b.east, md_pad::C),
-        (b.l1, md_pad::X),
-        (b.north, md_pad::Y),
-        (b.r1, md_pad::Z),
-        (b.start, md_pad::START),
-        (b.back, md_pad::MODE),
-    ];
-    map.iter().filter(|(on, _)| *on).fold(0, |bits, (_, bit)| bits | bit)
-}
-
 /// Keyboard → held Mega Drive bits: arrows, Z X C = A B C, A S D = X Y Z, Enter = Start,
 /// Right Shift = Mode.
 fn md_keyboard_bits(pressed: impl Fn(Scancode) -> bool) -> u16 {
@@ -401,17 +384,6 @@ fn md_keyboard_bits(pressed: impl Fn(Scancode) -> bool) -> u16 {
         (Scancode::RShift, md_pad::MODE),
     ];
     map.iter().filter(|(sc, _)| pressed(*sc)).fold(0, |bits, (_, bit)| bits | bit)
-}
-
-/// Gamepad → (held bits of `system`, NES turbo bits; zero on the Mega Drive).
-fn game_bits(system: System, b: &PadButtons, kind: PadKind) -> (u16, u8) {
-    match system {
-        System::MegaDrive => (md_pad_bits(b), 0),
-        _ => {
-            let (held, turbo) = pad_bits(b, kind);
-            (u16::from(held), turbo)
-        }
-    }
 }
 
 /// Keyboard → (held bits of `system`, NES turbo bits; zero on the Mega Drive).
@@ -524,23 +496,75 @@ impl Hold {
     }
 }
 
-/// While Back+Start are both held, the game sees neither (no accidental pause/select).
-fn mask_combo(bits: u16) -> u16 {
-    let combo = u16::from(pad::START | pad::SELECT);
-    if bits & combo == combo {
-        bits & !combo
-    } else {
-        bits
-    }
+/// Per physical controller, before any game-specific mapping. A shoulder already in use for
+/// turbo / X / Z must never turn into a save when the player presses Back.
+#[derive(Default, PartialEq, Eq)]
+enum QuickChord {
+    #[default]
+    Idle,
+    Modifier,
+    Loading(Duration),
+    /// An existing gameplay press, screenshot, menu hold or press outside active solo play.
+    Other,
+    /// The chord was used or cancelled. Swallow either release order, without rearming.
+    Consumed,
 }
 
-/// `mask_combo` for the bits of `system`: on the Mega Drive the pair is Mode+Start.
-fn mask_menu_combo(system: System, bits: u16) -> u16 {
-    let combo = md_pad::MODE | md_pad::START;
-    match system {
-        System::MegaDrive if bits & combo == combo => bits & !combo,
-        System::MegaDrive => bits,
-        _ => mask_combo(bits),
+#[derive(Default)]
+struct QuickPress {
+    save: bool,
+    load: bool,
+    progress: f32,
+}
+
+impl QuickChord {
+    fn sample(&mut self, b: &mut PadButtons, enabled: bool, dt: Duration, out: &mut QuickPress) {
+        let shoulder = b.l1 || b.r1;
+        if !b.back && !shoulder {
+            // Defer Select/Mode until we know Back wasn't the start of a shortcut.
+            b.back = enabled && *self == Self::Modifier && !b.start && !b.north;
+            *self = Self::Idle;
+            return;
+        }
+
+        let clear = enabled && !b.start && !b.north && b.lt < TRIGGER_THRESHOLD;
+        match self {
+            Self::Idle if !enabled || !b.back => {
+                *self = Self::Other;
+                return;
+            }
+            Self::Other if !enabled || !b.back || !shoulder => return,
+            Self::Idle | Self::Modifier if enabled && b.back && !shoulder => {
+                if b.start || b.north {
+                    *self = Self::Other;
+                    return;
+                }
+                *self = Self::Modifier;
+            }
+            Self::Idle | Self::Modifier if clear && b.back && b.r1 && !b.l1 => {
+                out.save = true;
+                *self = Self::Consumed;
+            }
+            Self::Idle | Self::Modifier if clear && b.back && b.l1 && !b.r1 => {
+                // The preceding frame interval was not part of this hold.
+                *self = Self::Loading(Duration::ZERO);
+            }
+            Self::Loading(elapsed) if clear && b.back && b.l1 && !b.r1 => {
+                *elapsed += dt;
+                if *elapsed >= HOLD_TIME {
+                    out.load = true;
+                    *self = Self::Consumed;
+                } else {
+                    out.progress = out.progress.max(elapsed.as_secs_f32() / HOLD_TIME.as_secs_f32());
+                }
+            }
+            _ => *self = Self::Consumed,
+        }
+        b.back = false;
+        b.l1 = false;
+        b.r1 = false;
+        b.start = false;
+        b.north = false;
     }
 }
 
@@ -825,6 +849,8 @@ struct Pad {
     ctrl: GameController,
     info: PadInfo,
     hold: Hold,
+    quick: QuickChord,
+    resume: ResumeGuard,
     /// Screenshot combo held at the previous poll (edge detection).
     shot: bool,
     /// Live lobby activity, including presses released between samples.
@@ -916,7 +942,7 @@ fn show_seat(ctrl: &mut GameController, slot: Option<usize>) {
 
 /// PlayStation, Xbox and Switch pads work out of the box, USB or Bluetooth, hot-plugged at any
 /// time (SDL's HIDAPI PS4/PS5 drivers are enabled via hints before the controller subsystem
-/// starts). One fixed layout, see `InputFrame::pads`. A connected pad has no seat: it takes the
+/// starts). The game selects the layout. A connected pad has no seat: it takes the
 /// lowest free one with its first game button while seating is on, so the pad in the player's
 /// hands is player 1 and idle pads (the Deck's own controls next to an external pad) take
 /// none. `reset_seats` empties the seats when a game starts; a pad that reconnects during the
@@ -943,9 +969,12 @@ pub struct Input {
     seats: Seats,
     /// Pads may take seats (a game runs, menu hidden).
     seating: bool,
+    solo_shortcuts: bool,
     /// The keyboard takes a seat of its own (`keyboard_seat`), and the one it has.
     keyboard_sits: bool,
     keyboard_at: Option<usize>,
+    waiting: bool,
+    keyboard_resume: ResumeGuard,
     /// Gamepad used last (instance id, kind); `None` after a keyboard key.
     hint: Option<(u32, PadKind)>,
     turbo: Turbo,
@@ -961,6 +990,7 @@ pub struct Input {
     steam_checked: Duration,
     /// System whose pad bits `poll` builds.
     system: System,
+    layout: Layout,
 }
 
 impl Input {
@@ -1003,8 +1033,11 @@ impl Input {
             last_poll: SystemTime::now(),
             seats: Seats::default(),
             seating: false,
+            solo_shortcuts: false,
             keyboard_sits: false,
             keyboard_at: None,
+            waiting: false,
+            keyboard_resume: ResumeGuard::default(),
             hint: None,
             turbo: Turbo::default(),
             repeat: Default::default(),
@@ -1016,6 +1049,7 @@ impl Input {
             steam_mtime: None,
             steam_checked: Duration::ZERO,
             system: System::Nes,
+            layout: Layout::new(System::Nes, &Profile::default()),
         };
         input.scan(Duration::ZERO, None);
         // Start-up pads are not hot-plug news.
@@ -1111,6 +1145,8 @@ impl Input {
             key,
             steam_slot,
             hold: Hold::default(),
+            quick: QuickChord::default(),
+            resume: ResumeGuard::default(),
             shot: false,
             active: false,
             pressed: false,
@@ -1190,8 +1226,18 @@ impl Input {
 
     /// The system of the game being played (NES until set): `InputFrame::pads` carries its pad
     /// bits from the next poll on. Navigation, hotkeys and seats do not change.
-    pub fn set_system(&mut self, system: System) {
+    pub fn set_system(&mut self, system: System, profile: &Profile) {
         self.system = system;
+        self.layout = Layout::new(system, profile);
+    }
+
+    /// Sample pad save/load chords only during live, foreground solo play.
+    pub fn set_solo_shortcuts(&mut self, enabled: bool) {
+        self.solo_shortcuts = enabled;
+    }
+
+    pub fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
     }
 
     /// Lets gamepads take seats: on while a game runs with the menu hidden.
@@ -1279,6 +1325,15 @@ impl Input {
                         }
                     }
                 }
+                Event::ControllerButtonUp { which, button: Button::Back | Button::LeftShoulder, .. } => {
+                    // A release and a second down can be queued between two polls. Sampling
+                    // just the final held bits would count the gap toward a destructive load.
+                    if let Some(p) = self.pads.iter_mut().find(|p| p.id() == which) {
+                        if matches!(p.quick, QuickChord::Loading(_)) {
+                            p.quick = QuickChord::Consumed;
+                        }
+                    }
+                }
                 Event::ControllerButtonDown { which, button, .. } => {
                     // An add and the first press can arrive together. Resolve the device
                     // before interpreting Misc1, and ignore queued presses from lost pads.
@@ -1292,7 +1347,9 @@ impl Input {
                     self.hint = Some((which, p.info.kind));
                     f.pad.used = true;
                     let back_held = p.ctrl.button(Button::Back);
-                    nav_button(&mut f.nav, button, back_held);
+                    if !(self.solo_shortcuts && back_held && matches!(button, Button::LeftShoulder | Button::RightShoulder)) {
+                        nav_button(&mut f.nav, button, back_held);
+                    }
                     match button {
                         Button::Y if !back_held => f.pad.shift = true,
                         Button::X => f.pad.layout = true,
@@ -1406,7 +1463,7 @@ impl Input {
 
         f.turbo_on = self.turbo.tick();
         let ks = events.keyboard_state();
-        let (keys, key_turbo) = key_bits(self.system, |sc| ks.is_scancode_pressed(sc));
+        let (keys, key_turbo) = self.keyboard_resume.keyboard(self.waiting, self.system, |sc| ks.is_scancode_pressed(sc));
         let pressed = keys != 0 || key_turbo != 0;
         if let Some(seat) = keyboard_seat(&mut self.seats, self.keyboard_sits, &mut self.keyboard_at, self.seating, pressed) {
             (f.pads[seat], f.turbo[seat]) = (keys, key_turbo);
@@ -1420,8 +1477,12 @@ impl Input {
             ks.is_scancode_pressed(Scancode::Right),
         ];
 
+        let quick_enabled = self.solo_shortcuts && !wake && f.focus.is_none() && !f.menu
+            && !f.save_state && !f.load_state && !f.rewind && f.dropped_file.is_none() && f.dropped_url.is_none()
+            && !f.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_)));
+        let mut quick = QuickPress::default();
         for p in &mut self.pads {
-            let b = p.buttons();
+            let mut b = p.buttons();
             let active = p.pressed || b.active();
             // A held stick on another pad must not override the last button or key.
             if active && !p.active && !f.pad.used && !f.key_used {
@@ -1432,6 +1493,7 @@ impl Input {
             for (acc, v) in dirs.iter_mut().zip([u, d, l, r]) {
                 *acc |= v;
             }
+            p.quick.sample(&mut b, quick_enabled, dt, &mut quick);
             let (fired, progress) = p.hold.update(b.back && b.start, if wake { Duration::ZERO } else { dt });
             f.menu |= fired;
             f.menu_hold = f.menu_hold.max(progress);
@@ -1440,9 +1502,8 @@ impl Input {
             f.fast_forward |= fast_forward;
             f.screenshot |= shot && !p.shot;
             p.shot = shot;
-            // Both combos hide plain buttons only; turbo bits are A/B and pass through.
-            let (held, turbo) = game_bits(self.system, &mask_shot_combo(&b), p.info.kind);
-            let held = mask_menu_combo(self.system, held);
+            p.resume.pad(self.waiting, &mut b);
+            let (held, turbo) = game_bits(&self.layout, &b, p.info.kind);
             if p.info.slot.is_none() && self.seating && (held != 0 || turbo != 0) {
                 if let Some(slot) = self.seats.sit(p.ctrl.instance_id(), &p.key) {
                     p.info.slot = Some(slot);
@@ -1453,6 +1514,15 @@ impl Input {
             if let Some(slot) = p.info.slot {
                 f.pads[slot] |= held;
                 f.turbo[slot] |= turbo;
+            }
+        }
+
+        // Don't resolve competing controllers by their connection order.
+        if !(f.menu || f.rewind || (quick.save && quick.load)) {
+            f.save_state |= quick.save;
+            f.load_state |= quick.load;
+            if !f.save_state && !f.load_state {
+                f.load_hold = quick.progress;
             }
         }
 
@@ -1522,6 +1592,11 @@ mod tests {
         let (south, east) = (one(|b| b.south = true), one(|b| b.east = true));
         let (west, north) = (one(|b| b.west = true), one(|b| b.north = true));
 
+        let nes = Layout::new(System::Nes, &Profile::default());
+        let pad_bits = |b: &PadButtons, kind| {
+            let (held, turbo) = game_bits(&nes, b, kind);
+            (u8::try_from(held).unwrap(), turbo)
+        };
         // Bottom and top = A, left and right = B.
         for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::SteamDeck, PadKind::Generic] {
             assert_eq!(pad_bits(&south, kind), (pad::A, 0));
@@ -1545,7 +1620,7 @@ mod tests {
             assert_eq!(pad_bits(&b, kind), (pad::SELECT, pad::A | pad::B));
 
             let b = PadButtons { back: true, start: true, ..Default::default() };
-            assert_eq!(pad_bits(&b, kind), (pad::SELECT | pad::START, 0));
+            assert_eq!(pad_bits(&b, kind), (0, 0));
             let b = PadButtons { lx: -0.6, ly: 0.4, up: true, ..Default::default() };
             assert_eq!(pad_bits(&b, kind), (pad::LEFT | pad::UP, 0));
         }
@@ -1554,6 +1629,93 @@ mod tests {
         assert!(l1.active() && south.active());
         assert!(PadButtons { lx: 0.6, ..Default::default() }.active());
         assert!(PadButtons { rt: 0.9, ..Default::default() }.active());
+    }
+
+    fn sample_quick(chord: &mut QuickChord, mut b: PadButtons, ms: u64) -> QuickPress {
+        let mut out = QuickPress::default();
+        chord.sample(&mut b, true, MS(ms), &mut out);
+        for system in [System::Nes, System::MegaDrive] {
+            let layout = Layout::new(system, &Profile::default());
+            assert_eq!(game_bits(&layout, &b, PadKind::Xbox), (0, 0), "leaked {system:?} input");
+        }
+        assert!(!b.back && !b.start && !b.north);
+        out
+    }
+
+    #[test]
+    fn input_quick_save_is_one_press_even_if_modifier_is_released_first() {
+        let back = PadButtons { back: true, ..Default::default() };
+        let save = PadButtons { r1: true, ..back };
+        let mut chord = QuickChord::default();
+        sample_quick(&mut chord, back, 16);
+        assert!(sample_quick(&mut chord, save, 16).save);
+        for b in [save, PadButtons { back: false, ..save }, save, back, PadButtons::default()] {
+            let press = sample_quick(&mut chord, b, 800);
+            assert!(!press.save && !press.load);
+        }
+        assert!(sample_quick(&mut chord, save, 16).save);
+    }
+
+    #[test]
+    fn input_quick_load_requires_continuous_hold_on_one_pad() {
+        let load = PadButtons { back: true, l1: true, ..Default::default() };
+        let mut chord = QuickChord::default();
+        assert!(!sample_quick(&mut chord, load, 800).load);
+        let half = sample_quick(&mut chord, load, 300);
+        assert_eq!(half.progress, 0.5);
+        assert!(!sample_quick(&mut chord, load, 299).load);
+        assert!(sample_quick(&mut chord, load, 1).load);
+        assert!(!sample_quick(&mut chord, load, 700).load);
+        for cancel in [
+            PadButtons { l1: false, ..load },
+            PadButtons { back: false, ..load },
+            PadButtons { r1: true, ..load },
+            PadButtons { start: true, ..load },
+            PadButtons { north: true, ..load },
+        ] {
+            let mut chord = QuickChord::default();
+            sample_quick(&mut chord, load, 16);
+            sample_quick(&mut chord, load, 599);
+            let press = sample_quick(&mut chord, cancel, 16);
+            assert!(!press.save && !press.load);
+            assert!(!sample_quick(&mut chord, load, 600).load);
+        }
+        // Losing focus, opening a menu or waking can't finish a stale press.
+        let mut interrupted = QuickChord::default();
+        sample_quick(&mut interrupted, load, 16);
+        let mut b = load;
+        let mut out = QuickPress::default();
+        interrupted.sample(&mut b, false, MS(3000), &mut out);
+        assert!(!out.load && !out.save && !b.active());
+        assert!(!sample_quick(&mut interrupted, load, 600).load);
+    }
+
+    #[test]
+    fn input_quick_preserves_play_and_does_not_save_during_turbo() {
+        let mut chord = QuickChord::default();
+        let mut out = QuickPress::default();
+        let back = PadButtons { back: true, ..Default::default() };
+        sample_quick(&mut chord, back, 16);
+        let mut release = PadButtons::default();
+        chord.sample(&mut release, true, MS(16), &mut out);
+        let nes = Layout::new(System::Nes, &Profile::default());
+        let md = Layout::new(System::MegaDrive, &Profile::default());
+        assert_eq!(game_bits(&nes, &release, PadKind::Xbox), (u16::from(pad::SELECT), 0));
+        assert_eq!(game_bits(&md, &release, PadKind::Xbox), (md_pad::MODE, 0));
+        sample_quick(&mut chord, PadButtons::default(), 16);
+        let mut turbo = PadButtons { r1: true, ..Default::default() };
+        chord.sample(&mut turbo, true, MS(16), &mut out);
+        assert_eq!(game_bits(&nes, &turbo, PadKind::Xbox), (0, pad::A));
+        let combo = PadButtons { r1: true, ..back };
+        assert!(!sample_quick(&mut chord, combo, 16).save);
+        // Netplay still handles every game button as before, held or tapped.
+        let mut net = QuickChord::default();
+        for mut b in [back, combo, PadButtons { l1: true, ..back }] {
+            let original = b;
+            net.sample(&mut b, false, MS(700), &mut out);
+            assert_eq!(b, original);
+        }
+        assert!(!out.save && !out.load);
     }
 
     #[test]
@@ -1568,18 +1730,20 @@ mod tests {
         // The combo is hidden from the game; other buttons pass through.
         let kind = PadKind::Xbox;
         let b = PadButtons { back: true, north: true, west: true, ..Default::default() };
-        assert_eq!(pad_bits(&mask_shot_combo(&b), kind), (pad::B, 0));
+        let nes = Layout::new(System::Nes, &Profile::default());
+        let md = Layout::new(System::MegaDrive, &Profile::default());
+        assert_eq!(game_bits(&nes, &b, kind), (u16::from(pad::B), 0));
         let overlap = PadButtons { start: true, ..b };
-        assert_eq!(pad_bits(&mask_shot_combo(&overlap), kind), (pad::B, 0));
-        assert_eq!(md_pad_bits(&mask_shot_combo(&overlap)), md_pad::A);
+        assert_eq!(game_bits(&nes, &overlap, kind), (u16::from(pad::B), 0));
+        assert_eq!(game_bits(&md, &overlap, kind), (md_pad::A, 0));
         // Without Back, North is A.
         let b = PadButtons { north: true, west: true, ..Default::default() };
-        assert_eq!(pad_bits(&mask_shot_combo(&b), kind), (pad::A | pad::B, 0));
+        assert_eq!(game_bits(&nes, &b, kind), (u16::from(pad::A | pad::B), 0));
         let b = PadButtons { back: true, ..Default::default() };
-        assert_eq!(pad_bits(&mask_shot_combo(&b), kind), (pad::SELECT, 0));
+        assert_eq!(game_bits(&nes, &b, kind), (u16::from(pad::SELECT), 0));
         // Triggers never reach the NES pad.
         let b = PadButtons { lt: 1.0, rt: 1.0, ..Default::default() };
-        assert_eq!(pad_bits(&b, kind), (0, 0));
+        assert_eq!(game_bits(&nes, &b, kind), (0, 0));
     }
 
     #[test]
@@ -1651,13 +1815,11 @@ mod tests {
         }
         assert_eq!(fired, 1);
         assert_eq!(h.update(false, MS(10)), (false, 0.0));
-        assert_eq!(
-            mask_combo(u16::from(pad::START | pad::SELECT | pad::A)),
-            u16::from(pad::A)
-        );
-        assert_eq!(mask_combo(u16::from(pad::START)), u16::from(pad::START));
-        let b = PadButtons { back: true, start: true, south: true, ..Default::default() };
-        assert_eq!(mask_combo(u16::from(pad_bits(&b, PadKind::Xbox).0)), u16::from(pad::A));
+        let nes = Layout::new(System::Nes, &Profile::default());
+        let start = PadButtons { start: true, ..Default::default() };
+        assert_eq!(game_bits(&nes, &start, PadKind::Xbox), (u16::from(pad::START), 0));
+        let b = PadButtons { back: true, south: true, ..start };
+        assert_eq!(game_bits(&nes, &b, PadKind::Xbox), (u16::from(pad::A), 0));
     }
 
     #[test]
@@ -1893,6 +2055,7 @@ mod tests {
 
     #[test]
     fn input_mega_drive_pad_mapping() {
+        let md = Layout::new(System::MegaDrive, &Profile::default());
         let cases: [(fn(&mut PadButtons), u16); 14] = [
             (|b| b.up = true, md_pad::UP),
             (|b| b.down = true, md_pad::DOWN),
@@ -1914,15 +2077,15 @@ mod tests {
             for (i, (press, bits)) in cases.iter().enumerate() {
                 let mut b = PadButtons::default();
                 press(&mut b);
-                assert_eq!(game_bits(System::MegaDrive, &b, kind), (*bits, 0), "case {i} {kind:?}");
+                assert_eq!(game_bits(&md, &b, kind), (*bits, 0), "case {i} {kind:?}");
             }
             let all = PadButtons { west: true, south: true, east: true, north: true, l1: true, r1: true, ..Default::default() };
             let six = md_pad::A | md_pad::B | md_pad::C | md_pad::X | md_pad::Y | md_pad::Z;
-            assert_eq!(game_bits(System::MegaDrive, &all, kind), (six, 0));
+            assert_eq!(game_bits(&md, &all, kind), (six, 0));
         }
         // The screenshot combo hides Mode and Y; triggers stay hotkeys.
         let b = PadButtons { back: true, north: true, west: true, lt: 1.0, ..Default::default() };
-        assert_eq!(game_bits(System::MegaDrive, &mask_shot_combo(&b), PadKind::Xbox), (md_pad::A, 0));
+        assert_eq!(game_bits(&md, &b, PadKind::Xbox), (md_pad::A, 0));
         assert_eq!(pad_hotkeys(&b), (true, false, true));
     }
 
@@ -1930,10 +2093,11 @@ mod tests {
     fn input_nes_bits_do_not_change_with_the_dispatch() {
         let w = |bits: u8| u16::from(bits);
         let b = PadButtons { south: true, west: true, l1: true, r1: true, back: true, up: true, ..Default::default() };
-        assert_eq!(game_bits(System::Nes, &b, PadKind::Xbox), (w(pad::A | pad::B | pad::SELECT | pad::UP), pad::A | pad::B));
+        let nes = Layout::new(System::Nes, &Profile::default());
+        assert_eq!(game_bits(&nes, &b, PadKind::Xbox), (w(pad::A | pad::B | pad::SELECT | pad::UP), pad::A | pad::B));
         let b = PadButtons { east: true, ..Default::default() };
-        assert_eq!(game_bits(System::Nes, &b, PadKind::Nintendo), (w(pad::A), 0));
-        assert_eq!(game_bits(System::Nes, &b, PadKind::Xbox), (w(pad::B), 0));
+        assert_eq!(game_bits(&nes, &b, PadKind::Nintendo), (w(pad::A), 0));
+        assert_eq!(game_bits(&nes, &b, PadKind::Xbox), (w(pad::B), 0));
         let keys = |sc: Scancode| matches!(sc, Scancode::X | Scancode::S | Scancode::A | Scancode::Return);
         assert_eq!(key_bits(System::Nes, keys), (w(pad::A | pad::START), pad::A | pad::B));
         // The same keys are B, X, Y and Start on the Mega Drive.
@@ -1964,19 +2128,65 @@ mod tests {
 
     #[test]
     fn input_mode_start_is_masked_on_the_mega_drive() {
-        let md = System::MegaDrive;
+        let md = Layout::new(System::MegaDrive, &Profile::default());
         let b = PadButtons { back: true, start: true, south: true, ..Default::default() };
-        let (held, _) = game_bits(md, &b, PadKind::Xbox);
-        assert_eq!(held, md_pad::MODE | md_pad::START | md_pad::B);
-        assert_eq!(mask_menu_combo(md, held), md_pad::B);
-        assert_eq!(mask_menu_combo(md, md_pad::START | md_pad::C), md_pad::START | md_pad::C);
-        assert_eq!(mask_menu_combo(md, md_pad::MODE), md_pad::MODE);
-        // Mega Drive bits that equal NES Select+Start (LEFT | RIGHT here) are left alone, and
-        // the NES pair is masked as before.
-        let nes_combo = u16::from(pad::START | pad::SELECT);
-        assert_eq!(mask_menu_combo(md, nes_combo), nes_combo);
-        assert_eq!(mask_menu_combo(System::Nes, nes_combo | u16::from(pad::A)), u16::from(pad::A));
-        assert_eq!(mask_menu_combo(System::Nes, md_pad::MODE | md_pad::START), md_pad::MODE | md_pad::START);
+        assert_eq!(game_bits(&md, &b, PadKind::Xbox), (md_pad::B, 0));
+        let b = PadButtons { start: true, east: true, ..Default::default() };
+        assert_eq!(game_bits(&md, &b, PadKind::Xbox), (md_pad::START | md_pad::C, 0));
+        // Mega Drive LEFT | RIGHT coincides with NES Select+Start, not the physical chord.
+        let b = PadButtons { left: true, right: true, ..Default::default() };
+        assert_eq!(game_bits(&md, &b, PadKind::Xbox), (md_pad::LEFT | md_pad::RIGHT, 0));
+    }
+
+    #[test]
+    fn input_remap_masks_physical_shortcuts_not_game_actions() {
+        use crate::app::remap::Action::*;
+        let mut profile = Profile::default();
+        profile.buttons[..8].copy_from_slice(&[Select, Start, TurboA, B, Off, A, TurboB, B]);
+        let nes = Layout::new(System::Nes, &profile);
+        let b = PadButtons { south: true, east: true, west: true, l1: true, ..Default::default() };
+        let expected = (u16::from(pad::SELECT | pad::START), pad::A);
+        assert_eq!(game_bits(&nes, &b, PadKind::Nintendo), expected);
+        for b in [PadButtons { back: true, north: true, ..b }, PadButtons { back: true, start: true, ..b }] {
+            assert_eq!(game_bits(&nes, &b, PadKind::Xbox), expected);
+        }
+        let mut quick = QuickChord::default();
+        let mut chord = PadButtons { back: true, r1: true, ..Default::default() };
+        let mut out = QuickPress::default();
+        quick.sample(&mut chord, true, MS(16), &mut out);
+        assert!(out.save);
+        assert_eq!(game_bits(&nes, &chord, PadKind::Xbox), (0, 0));
+    }
+
+    #[test]
+    fn input_remap_continue_masks_start_only_until_its_release() {
+        use crate::app::remap::Action;
+        for (system, start, x) in [
+            (System::Nes, u16::from(pad::START), u16::from(pad::A)),
+            (System::MegaDrive, md_pad::START, md_pad::B),
+        ] {
+            let keys = |sc| matches!(sc, Scancode::Return | Scancode::X);
+            let mut keyboard = ResumeGuard::default();
+            assert_eq!(keyboard.keyboard(true, system, keys), (x, 0));
+            assert_eq!(keyboard.keyboard(false, system, keys), (x, 0));
+            keyboard.keyboard(false, system, |_| false);
+            assert_eq!(keyboard.keyboard(false, system, keys), (x | start, 0));
+        }
+        let mut profile = Profile::default();
+        profile.buttons[0] = Action::Start;
+        profile.buttons[7] = Action::TurboA;
+        let layout = Layout::new(System::Nes, &profile);
+        let mut guard = ResumeGuard::default();
+        let mut sample = |waiting, start| {
+            let mut b = PadButtons { south: true, start, ..Default::default() };
+            guard.pad(waiting, &mut b);
+            game_bits(&layout, &b, PadKind::Xbox)
+        };
+        let held = u16::from(pad::START);
+        assert_eq!(sample(true, true), (held, 0));
+        assert_eq!(sample(false, true), (held, 0));
+        assert_eq!(sample(false, false), (held, 0));
+        assert_eq!(sample(false, true), (held, pad::A));
     }
 
     #[test]
@@ -2075,8 +2285,30 @@ mod tests {
         press(Button::Back, false);
         poll(&mut input);
 
+        input.set_solo_shortcuts(true);
+        press(Button::Back, true);
+        poll(&mut input);
+        press(Button::RightShoulder, true);
+        let save = poll(&mut input);
+        assert!(save.save_state && !save.load_state && !save.menu);
+        assert_eq!(save.nav, Nav::default());
+        assert!(!poll(&mut input).save_state);
+        press(Button::Back, false);
+        press(Button::RightShoulder, false);
+        poll(&mut input);
+        press(Button::Back, true);
+        press(Button::LeftShoulder, true);
+        let frames: Vec<_> = (0..60).map(|_| poll(&mut input)).collect();
+        assert_eq!(frames.iter().filter(|f| f.load_state).count(), 1);
+        assert!(frames.iter().any(|f| f.load_hold > 0.5));
+        assert!(frames.iter().all(|f| !f.menu && !f.save_state && f.nav == Nav::default()));
+        press(Button::Back, false);
+        press(Button::LeftShoulder, false);
+        poll(&mut input);
+        input.set_solo_shortcuts(false);
+
         // Mega Drive: the same pad gives six-button bits, the shoulders are X and Z, no turbo.
-        input.set_system(System::MegaDrive);
+        input.set_system(System::MegaDrive, &Profile::default());
         input.set_seating(true);
         for (button, bit) in [
             (Button::X, md_pad::A),
@@ -2108,8 +2340,32 @@ mod tests {
         press(Button::Start, false);
         assert_eq!(poll(&mut input).pads[0], md_pad::MODE);
         // Back to the NES: Back alone is Select again.
-        input.set_system(System::Nes);
+        input.set_system(System::Nes, &Profile::default());
         assert_eq!(poll(&mut input).pads[0], u16::from(pad::SELECT));
+        press(Button::Back, false);
+        poll(&mut input);
+
+        use crate::app::remap::Action;
+        let mut profile = Profile::default();
+        profile.buttons[0] = Action::TurboB;
+        input.set_system(System::Nes, &profile);
+        press(Button::A, true);
+        let f = poll(&mut input);
+        assert!(f.nav.confirm);
+        assert_eq!((f.pads[0], f.turbo[0]), (0, pad::B));
+        press(Button::A, false);
+        poll(&mut input);
+
+        profile.buttons[0] = Action::Z;
+        profile.buttons[3] = Action::A;
+        profile.buttons[6] = Action::C;
+        input.set_system(System::MegaDrive, &profile);
+        press(Button::A, true);
+        press(Button::Back, true);
+        press(Button::Y, true);
+        let f = poll(&mut input);
+        assert!(f.screenshot && f.nav.confirm && !f.nav.fav);
+        assert_eq!((f.pads[0], f.turbo[0]), (md_pad::Z, 0));
     }
 
     #[test]

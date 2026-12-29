@@ -327,6 +327,11 @@ impl Md {
         &self.m.s.ram
     }
 
+    /// Cartridge RAM at a byte offset from the first aligned SRAM word.
+    pub fn peek_cart_ram(&self, offset: u16) -> Option<u8> {
+        self.m.cart.peek_ram(&self.m.s.cart, offset)
+    }
+
     /// Debugging and tests: the Z80's 8 KB RAM.
     pub fn z80_ram(&self) -> &[u8] {
         &self.m.s.zram
@@ -357,6 +362,23 @@ impl Md {
 
     /// Loads a [`Md::save_state`] blob. On any error the running machine is left unchanged.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let state = Self::decode_state(bytes, self.info().crc32, Some(self.region()))?;
+        if !self.m.cart.accepts(&state.cart) {
+            return Err(StateError::Corrupt);
+        }
+        self.m.s = state;
+        self.m.vdp_due = 0;
+        self.m.z80_due = 0;
+        self.m.audio.clear();
+        Ok(())
+    }
+
+    /// Check a portable save without installing it, accepting all supported regions.
+    pub fn validate_state(bytes: &[u8], crc32: u32) -> Result<(), StateError> {
+        Self::decode_state(bytes, crc32, None).map(drop)
+    }
+
+    fn decode_state(bytes: &[u8], crc32: u32, region: Option<Region>) -> Result<State, StateError> {
         if bytes.len() < 4 || &bytes[..4] != STATE_MAGIC {
             return Err(StateError::BadMagic);
         }
@@ -368,22 +390,15 @@ impl Md {
             return Err(StateError::Version(version));
         }
         let crc = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-        if crc != self.info().crc32 || bytes[10] != region_byte(self.region()) {
+        if crc != crc32 || bytes[10] > 2 || region.is_some_and(|r| bytes[10] != region_byte(r)) {
             return Err(StateError::WrongRom);
         }
         let state: State = state_options().deserialize(&bytes[STATE_HEADER_LEN..]).map_err(|_| StateError::Corrupt)?;
         // The memory maps index these without checks.
-        if state.ram.len() != self.m.s.ram.len()
-            || state.zram.len() != self.m.s.zram.len()
-            || !self.m.cart.accepts(&state.cart)
-        {
+        if state.ram.len() != 0x10000 || state.zram.len() != 0x2000 {
             return Err(StateError::Corrupt);
         }
-        self.m.s = state;
-        self.m.vdp_due = 0;
-        self.m.z80_due = 0;
-        self.m.audio.clear();
-        Ok(())
+        Ok(state)
     }
 }
 

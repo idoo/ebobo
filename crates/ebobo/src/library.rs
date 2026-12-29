@@ -69,7 +69,7 @@ const EMUDECK_DIRS: [&str; 3] = ["Emulation/roms/nes", "Emulation/roms/genesis",
 /// `/run/media/**/Emulation/roms/` (EmuDeck on Steam Deck, internal and SD card). A folder
 /// reached twice (a symlink, or ~/ROMs and ~/roms on a Mac's case-blind disk) is listed once,
 /// under its first spelling.
-pub fn default_dirs() -> Vec<PathBuf> {
+pub(crate) fn default_dirs() -> Vec<PathBuf> {
     // Windows has no HOME variable; on a Mac and Linux this reads HOME.
     let home = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf());
     let mut dirs = candidate_dirs(home.as_deref(), Path::new("/run/media"));
@@ -98,13 +98,23 @@ fn candidate_dirs(home: Option<&Path>, media: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// Immediate folders only. Never descend through links, even back into the parent.
+pub(crate) fn child_dirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // DirEntry::file_type does not follow links. Don't reject all Windows reparse
+        // points: a OneDrive folder may have that attribute without being a link.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            out.push(entry.path());
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
 fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = match fs::read_dir(dir) {
-        Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect(),
-        Err(_) => Vec::new(),
-    };
-    out.sort();
-    out
+    child_dirs(dir).unwrap_or_default()
 }
 
 fn ext_lower(path: &Path) -> Option<String> {
@@ -422,13 +432,14 @@ fn save_cache(path: &Path, rows: &HashMap<PathBuf, CacheRow>) {
 
 #[derive(Default)]
 struct ScanState {
+    dirs: Arc<[PathBuf]>,
     scanning: bool,
     /// A rescan was requested while scanning: run once more.
     pending: bool,
 }
 
 struct Shared {
-    dirs: Vec<PathBuf>,
+    defaults: fn() -> Vec<PathBuf>,
     cache_path: PathBuf,
     entries: Mutex<Vec<RomEntry>>,
     /// Files added by `add_file`, kept across rescans.
@@ -469,6 +480,10 @@ impl Shared {
     }
 
     fn scan_once(&self) {
+        // Snapshot the settings without holding a lock across any disk access. Discover
+        // mounts again on Rescan, including SD cards inserted since launch.
+        let dirs = Arc::clone(&lock(&self.state).dirs);
+        let defaults = (self.defaults)();
         let old_cache = load_cache(&self.cache_path);
         let mut new_cache = HashMap::new();
         // First scan: entries appear in the shared list as they are found. Rescans keep the old
@@ -487,7 +502,7 @@ impl Shared {
                 insert_sorted(found, entry);
             }
         };
-        for dir in &self.dirs {
+        for dir in defaults.iter().chain(dirs.iter().filter(|dir| !defaults.contains(dir))) {
             let mut files = Vec::new();
             collect_files(dir, 0, &mut files, &mut patches, &mut budget);
             for (path, size, mtime) in files {
@@ -578,7 +593,15 @@ fn collect_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, u128)>, 
         if hidden {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(mut meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_symlink() {
+            // Keep individual ROM links working, but never recurse into a directory link.
+            let Ok(target) = fs::metadata(&path) else { continue };
+            if !target.is_file() {
+                continue;
+            }
+            meta = target;
+        }
         if meta.is_dir() {
             if depth < MAX_DEPTH {
                 collect_files(&path, depth + 1, out, patches, budget);
@@ -603,19 +626,24 @@ pub struct Library {
 }
 
 impl Library {
-    /// Starts with the games the cache file remembers and scans `dirs` on a background thread.
+    /// Start with the cached games and scan the default folders plus the user's choices.
     pub fn new(dirs: Vec<PathBuf>) -> Library {
-        Library::with_cache(dirs, crate::config::data_dir().join("library-cache.tsv"))
+        Library::open(dirs, crate::config::data_dir().join("library-cache.tsv"), default_dirs)
     }
 
+    #[cfg(test)]
     fn with_cache(dirs: Vec<PathBuf>, cache_path: PathBuf) -> Library {
+        Library::open(dirs, cache_path, Vec::new)
+    }
+
+    fn open(dirs: Vec<PathBuf>, cache_path: PathBuf, defaults: fn() -> Vec<PathBuf>) -> Library {
         let lib = Library {
             shared: Arc::new(Shared {
-                dirs,
+                defaults,
                 entries: Mutex::new(cached_entries(&cache_path)),
                 cache_path,
                 extra: Mutex::new(Vec::new()),
-                state: Mutex::new(ScanState::default()),
+                state: Mutex::new(ScanState { dirs: dirs.into(), ..ScanState::default() }),
                 reads: AtomicUsize::new(0),
                 generation: AtomicU64::new(0),
             }),
@@ -635,6 +663,11 @@ impl Library {
 
     pub fn is_scanning(&self) -> bool {
         lock(&self.shared.state).scanning
+    }
+
+    pub fn set_dirs(&self, dirs: &[PathBuf]) {
+        lock(&self.shared.state).dirs = Arc::from(dirs);
+        self.rescan();
     }
 
     pub fn rescan(&self) {
@@ -1156,6 +1189,41 @@ mod tests {
         assert_eq!(lib.shared.reads.load(Ordering::Relaxed), 7);
         assert!(lib.add_file(&root.join("firmware.bin")).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_folder_changes_reach_existing_clones_and_keep_files() {
+        let root = temp_dir("change-dirs");
+        let dir = root.join("games");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("test.nes");
+        fs::write(&file, rom(0, false, 1)).unwrap();
+        let lib = Library::with_cache(vec![], root.join("cache.tsv"));
+        let guest = lib.clone();
+        lib.set_dirs(&[dir]);
+        wait(&guest);
+        assert_eq!(guest.entries()[0].path, file);
+        lib.set_dirs(&[]);
+        wait(&guest);
+        assert!(guest.entries().is_empty());
+        assert!(file.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_folder_links_do_not_escape_or_loop() {
+        let root = temp_dir("folder-links");
+        let dir = root.join("games");
+        fs::create_dir(&dir).unwrap();
+        fs::write(root.join("outside.nes"), rom(0, false, 1)).unwrap();
+        std::os::unix::fs::symlink(&root, dir.join("parent")).unwrap();
+        fs::write(dir.join("notes.txt"), "not a folder").unwrap();
+        assert!(child_dirs(&dir).unwrap().is_empty());
+        let lib = Library::with_cache(vec![dir], root.join("cache.tsv"));
+        wait(&lib);
+        assert!(lib.entries().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

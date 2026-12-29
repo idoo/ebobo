@@ -43,6 +43,7 @@ Section "ebobo ${VERSION} and Start menu shortcut"
     SectionIn RO
     SetOutPath "$INSTDIR"
     File "../../dist/windows/ebobo.exe"
+    File "../../LICENSE"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\ebobo.lnk" "$INSTDIR\ebobo.exe"
 
@@ -92,6 +93,7 @@ Section "Uninstall"
         Delete "$SMPROGRAMS\ebobo.lnk"
         DeleteRegKey HKCU "${UNINSTALL}"
     ${EndIf}
+    Delete "$INSTDIR\LICENSE"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
 SectionEnd

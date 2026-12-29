@@ -1,6 +1,14 @@
 //! Menus, lobby screen, pause menu, on-screen display and toasts, drawn on the 256x240 canvas.
 //! Gamepad-first (Steam Deck), keyboard works everywhere. Owner: ui slice (also owns i18n.rs).
 
+mod achievements;
+mod away;
+mod remap;
+mod transfer;
+mod cloud;
+mod folders;
+
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -33,7 +41,12 @@ pub enum OpenFailure<'a> {
 /// What the user asked for; the app performs it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
+    AchievementLogin,
+    AchievementLogout,
     PlaySolo(RomEntry),
+    CloudFolder(PathBuf),
+    /// Index into the exact list shown at launch; None cancels the launch.
+    CloudChoice(Option<usize>),
     HostRoom(RomEntry),
     /// Normalised room code.
     JoinRoom(invite::Invite),
@@ -64,6 +77,7 @@ pub enum UiAction {
     Reset,
     SaveState,
     LoadState,
+    UndoLoad,
     /// Pause menu slot row changed the current save slot (0-based).
     SelectSlot(u8),
     LeaveGame,
@@ -77,6 +91,7 @@ pub enum UiAction {
     Rescan,
     /// Delete a game's file for good; asked for and confirmed in the game's menu.
     DeleteRom(PathBuf),
+    TransferProgress(crate::app::progress::Transfer),
     /// Run `ebobo_net::diagnose` in the background and hand the result to `Ui::set_net_diag`.
     RunNetCheck,
     Quit,
@@ -100,6 +115,8 @@ pub struct GameView<'a> {
     /// Solo: the current slot's picture, `slots::THUMB_W` x `slots::THUMB_H` RGBA (`None` =
     /// the slot is empty or was saved before pictures existed).
     pub slot_thumb: Option<&'a [u8]>,
+    /// Solo: there is a position to return to from before a manual load.
+    pub can_undo_load: bool,
     /// Netplay: a shared save exists, so "Load for everyone" can load it.
     pub can_load: bool,
     /// This player may save and load (the room's save setting; always in solo).
@@ -134,6 +151,7 @@ pub enum Text {
     SavingClip,
     StateSaved,
     StateLoaded,
+    LoadUndone,
     NoQuickSave,
     SavesHostOnly,
     SavesOff,
@@ -221,6 +239,12 @@ fn ping_color(ms: u32) -> Color {
     }
 }
 
+struct NetUnits {
+    second: char,
+    millis: &'static str,
+    frame: char,
+}
+
 /// Name of a saved online game kind.
 fn resume_label(kind: ResumeKind) -> S {
     match kind {
@@ -283,6 +307,8 @@ enum Purpose {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
+    AchievementUser,
+    AchievementPassword,
     Addr,
     Company,
     Nick,
@@ -295,17 +321,21 @@ enum Field {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
+    Achievements,
     Watch(WatchState),
     Main,
     Picker(Purpose),
+    Folders,
     Code,
     ByIp,
     Field(Field),
     Settings,
     /// Settings ▸ Advanced: server address, always-relay, network check.
     Advanced,
+    Cloud,
     /// Settings ▸ Advanced ▸ Network check.
     NetCheck,
+    Remap,
     Lobby,
     RoomGame,
     Pause,
@@ -335,7 +365,11 @@ impl Screen {
             Screen::Pause => 7,
             Screen::Advanced => 8,
             Screen::NetCheck => 9,
+            Screen::Remap => 14,
+            Screen::Achievements => 12,
+            Screen::Cloud => 13,
             Screen::RoomGame => 10,
+            Screen::Folders => 11,
         }
     }
 }
@@ -362,10 +396,9 @@ struct GameMenu {
 }
 
 impl GameMenu {
-    /// How many rows the menu has: favourite, rename, hide, delete, and "Play online" first
-    /// in the solo library.
+    /// The solo library also offers to host the selected game.
     fn rows(&self) -> usize {
-        4 + usize::from(self.online.is_some())
+        7 + usize::from(self.online.is_some())
     }
 }
 
@@ -392,6 +425,12 @@ impl Item {
     }
     fn value(label: &str, value: String, arrows: bool) -> Item {
         Item { label: label.to_string(), value: Some(value), arrows, disabled: false }
+    }
+
+    /// A right-aligned name shares 26 columns with its translated label and a gap.
+    fn named(label: &str, name: &str, limit: usize) -> Item {
+        let room = 25usize.saturating_sub(label.chars().count());
+        Item::value(label, trunc(name, room.min(limit)), false)
     }
 }
 
@@ -432,8 +471,9 @@ fn saves_label(p: SavePolicy) -> S {
     }
 }
 
-const MAIN_ITEMS: [S; 6] = [S::CreateRoom, S::JoinByCode, S::PlaySolo, S::ByIp, S::Settings, S::Quit];
+const MAIN_ITEMS: [S; 7] = [S::Rejoin, S::CreateRoom, S::JoinByCode, S::PlaySolo, S::ByIp, S::Settings, S::Quit];
 const PAUSE_SOLO: [S; 8] = [S::Resume, S::Slot, S::SaveState, S::LoadState, S::Reset, S::SaveClip, S::PlayClip, S::ExitToMenu];
+const PAUSE_SOLO_UNDO: [S; 9] = [S::Resume, S::Slot, S::SaveState, S::LoadState, S::UndoLoad, S::Reset, S::SaveClip, S::PlayClip, S::ExitToMenu];
 const PAUSE_NET: [S; 7] = [S::Resume, S::SaveAll, S::LoadAll, S::ResetAll, S::SaveClip, S::PlayClip, S::ExitGame];
 const PAUSE_HOST: [S; 9] = [S::Resume, S::SaveAll, S::LoadAll, S::ResetAll, S::RewindAll, S::SaveClip, S::PlayClip, S::RoomAll, S::ExitGame];
 const DELAYS: [Option<u8>; 7] = [None, Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
@@ -442,6 +482,7 @@ fn pause_items(game: Option<&GameView>) -> &'static [S] {
     match game {
         Some(g) if g.netplay && g.host => &PAUSE_HOST,
         Some(g) if g.netplay => &PAUSE_NET,
+        Some(g) if g.can_undo_load => &PAUSE_SOLO_UNDO,
         _ => &PAUSE_SOLO,
     }
 }
@@ -557,10 +598,11 @@ struct Press {
 pub struct Ui {
     lang: Lang,
     stack: Vec<Screen>,
-    sel: [usize; 11],
+    sel: [usize; 16],
     groups: party::Groups,
     /// The library screen shares one selection across all pickers.
     cards: Cards,
+    folders: Option<folders::Picker>,
     /// The games list handed to `cards`, kept empty between frames for its allocation.
     games: Vec<cards::Game<'static>>,
     /// "Cannot run" texts of the library's unsupported NES games: (library index, mapper, text).
@@ -573,6 +615,7 @@ pub struct Ui {
     code: [Option<u8>; CODE_LEN],
     code_cur: usize,
     field: String,
+    achievements: achievements::Achievements,
     /// The field's prefilled text is selected as a whole (a game's name being changed): the
     /// first character typed or deleted replaces all of it, as in any rename box. An arrow
     /// key or a tap on the box keeps the text to add to.
@@ -580,11 +623,18 @@ pub struct Ui {
     /// Last room code sent to join; pre-filled on the next code entry (kept after a failure).
     last_code: Option<invite::Invite>,
     code_server: Option<String>,
+    /// Independent of the editable code field: a failed new join must not overwrite this.
+    rejoin: Option<(invite::Invite, bool)>,
+    /// Home labels and the room code only change on a language or offer change.
+    home_rows: std::cell::OnceCell<Vec<Item>>,
     modal: Option<Modal>,
     /// The open menu of a library game; only it takes input while it is open.
     menu: Option<GameMenu>,
+    remap: Option<remap::Editor>,
+    transfer: Option<transfer::Job>,
     toasts: Vec<(String, f32)>,
     clock: f32,
+    cloud: cloud::Page,
     /// Last network check result (`None` before the first one finishes).
     diag: Option<NetDiag>,
     /// A network check runs in the background.
@@ -629,9 +679,10 @@ impl Ui {
         Ui {
             lang,
             stack: Vec::new(),
-            sel: [0; 11],
+            sel: [0; 16],
             groups: party::Groups::default(),
             cards: Cards::new(),
+            folders: None,
             games: Vec::new(),
             notes: Vec::new(),
             now: unix_now(),
@@ -640,14 +691,20 @@ impl Ui {
             code: [None; CODE_LEN],
             code_cur: 0,
             field: String::new(),
+            achievements: achievements::Achievements::default(),
             field_all: false,
             last_code: None,
             code_server: None,
+            rejoin: None,
+            home_rows: std::cell::OnceCell::new(),
             modal: None,
             menu: None,
+            remap: None,
+            transfer: None,
             toasts: Vec::new(),
             clock: 0.0,
             diag: None,
+            cloud: cloud::Page::Settings,
             diag_running: false,
             update: None,
             regions: Vec::new(),
@@ -678,6 +735,7 @@ impl Ui {
 
     pub fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
+        self.home_rows.take();
         self.notes.clear();
     }
 
@@ -685,6 +743,34 @@ impl Ui {
     pub fn show_main(&mut self) {
         self.stack = vec![Screen::Main];
         self.press = None;
+    }
+
+    fn main_items(&self) -> &'static [S] {
+        &MAIN_ITEMS[usize::from(self.rejoin.is_none())..]
+    }
+
+    /// On a drop the next deliberate confirm goes straight back, without a modal.
+    pub fn offer_rejoin(&mut self, room: invite::Invite, watching: bool) {
+        self.modal = None;
+        self.regions.clear();
+        self.rejoin = Some((room, watching));
+        self.home_rows.take();
+        self.sel[Screen::Main.slot()] = 0;
+    }
+
+    /// A deliberate exit forgets the room, not just the visible shortcut.
+    pub fn forget_room(&mut self) {
+        self.last_code = None;
+        self.code_server = None;
+        self.code = [None; CODE_LEN];
+        if self.rejoin.take().is_some() {
+            self.home_rows.take();
+            self.press = None;
+            self.regions.clear();
+            let selected = &mut self.sel[Screen::Main.slot()];
+            // Keep the same action focused; a removed Rejoin falls back to Join by code.
+            *selected = selected.checked_sub(1).unwrap_or(1);
+        }
     }
 
     /// The solo library of cards over the main menu (`--library`).
@@ -696,6 +782,10 @@ impl Ui {
     /// The user is idle at a start screen (the main menu, or the solo library with no box,
     /// game menu or search on it): the self-updater may relaunch now.
     pub fn idle_at_home(&self) -> bool {
+        // A relaunch would discard the room or the session-only sign-in.
+        if self.rejoin.is_some() || self.achievement_session_active() {
+            return false;
+        }
         match self.stack.as_slice() {
             [Screen::Main] => true,
             [Screen::Main, Screen::Picker(Purpose::Solo)] => self.modal.is_none() && self.menu.is_none() && self.cards.search().is_empty(),
@@ -835,10 +925,9 @@ impl Ui {
     /// Box listing what changed in `version` (`whatsnew::NOTES`), one item per change.
     pub fn whats_new(&mut self, version: &str) {
         let mut lines = Vec::new();
-        for &(ru, en) in crate::whatsnew::NOTES {
-            let note = if self.lang == Lang::Ru { ru } else { en };
+        for &note in crate::whatsnew::NOTES {
             // Two columns go to the "- " marker / the indent, so a line stays within 27.
-            for (i, line) in wrap(note, 25).into_iter().enumerate() {
+            for (i, line) in wrap(self.t(note), 25).into_iter().enumerate() {
                 lines.push(format!("{}{line}", if i == 0 { "- " } else { "  " }));
             }
         }
@@ -872,6 +961,7 @@ impl Ui {
             Text::SavingClip => S::SavingClip,
             Text::StateSaved => S::StateSaved,
             Text::StateLoaded => S::StateLoaded,
+            Text::LoadUndone => S::LoadUndone,
             Text::CantOpenRomOnline => S::NoRomOnline,
             Text::NoQuickSave => S::NoQuickSave,
             Text::SavesHostOnly => S::SavesHostOnly,
@@ -916,6 +1006,10 @@ impl Ui {
     pub fn update(&mut self, input: &InputFrame, ctx: &mut UiCtx, dt: Duration) -> Option<UiAction> {
         self.clock += dt.as_secs_f32();
         self.read_clock();
+        if self.transferring() {
+            self.poll_transfer();
+            return None;
+        }
         // A gamepad press or a tap opens the next text field with the built-in keyboard,
         // Enter on a physical keyboard without it.
         if input.pad.used || input.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_))) {
@@ -981,8 +1075,17 @@ impl Ui {
         let top = *self.stack.last()?;
         match top {
             Screen::Main => {
-                let i = self.menu_step(top, MAIN_ITEMS.len(), &nav)?;
-                match MAIN_ITEMS[i] {
+                let items = self.main_items();
+                if nav.back && items[self.sel[top.slot()]] == S::Rejoin {
+                    self.forget_room();
+                    return None;
+                }
+                let i = self.menu_step(top, items.len(), &nav)?;
+                match items[i] {
+                    S::Rejoin => {
+                        let (room, watching) = self.rejoin.as_ref()?;
+                        return Some(if *watching { UiAction::WatchRoom(room.clone()) } else { UiAction::JoinRoom(room.clone()) });
+                    }
                     S::CreateRoom => self.push(Screen::Picker(Purpose::Host)),
                     S::JoinByCode => self.open_code(),
                     S::PlaySolo => self.push(Screen::Picker(Purpose::Solo)),
@@ -993,6 +1096,7 @@ impl Ui {
                 None
             }
             Screen::Picker(purpose) => self.update_picker(purpose, input, ctx, dt),
+            Screen::Folders => self.update_folders(input, ctx.config),
             Screen::Code => self.update_code(input),
             Screen::Watch(state) => {
                 if nav.back {
@@ -1014,7 +1118,10 @@ impl Ui {
             Screen::Field(field) => self.update_field(field, input, ctx),
             Screen::Settings => self.update_settings(&nav, ctx),
             Screen::Advanced => self.update_advanced(&nav, ctx),
+            Screen::Achievements => self.update_achievements(&nav),
             Screen::NetCheck => self.update_net_check(&nav),
+            Screen::Remap => self.update_remap(input, ctx.pads),
+            Screen::Cloud => self.update_cloud(&nav, ctx),
             Screen::RoomGame => self.update_room_game(ctx.lobby?, &nav),
             Screen::Lobby => {
                 if nav.back {
@@ -1115,6 +1222,7 @@ impl Ui {
                     S::SaveAll if !can_save => return None,
                     S::SaveState | S::SaveAll => UiAction::SaveState,
                     S::LoadState => UiAction::LoadState,
+                    S::UndoLoad => UiAction::UndoLoad,
                     // Loading throws away everyone's progress since the save: ask first. F7
                     // skips the question (the app handles it without the menu).
                     S::LoadAll => {
@@ -1174,13 +1282,17 @@ impl Ui {
         match top {
             Some(Screen::Main) => self.draw_main(canvas, font, ctx, &mut h),
             Some(Screen::Picker(p)) => self.draw_picker(canvas, font, ctx, p, &mut h),
+            Some(Screen::Folders) => self.draw_folders(canvas, font, &mut h),
             Some(Screen::Code) => self.draw_code(canvas, font, input.hint_kind, &mut h),
             Some(Screen::Watch(state)) => self.draw_watch(canvas, font, state, ctx.lobby),
             Some(Screen::ByIp) => self.draw_by_ip(canvas, font, ctx, &mut h),
             Some(Screen::Field(f)) => self.draw_field(canvas, font, f),
             Some(Screen::Settings) => self.draw_settings(canvas, font, ctx, input.hint_kind, &mut h),
             Some(Screen::Advanced) => self.draw_advanced(canvas, font, ctx, &mut h),
+            Some(Screen::Achievements) => self.draw_achievements(canvas, font, &mut h),
             Some(Screen::NetCheck) => self.draw_net_check(canvas, font),
+            Some(Screen::Remap) => self.draw_remap(canvas, font, input.hint_kind, ctx.pads, &mut h),
+            Some(Screen::Cloud) => self.draw_cloud(canvas, font, ctx, &mut h),
             Some(Screen::RoomGame) => {
                 if let Some(lobby) = ctx.lobby {
                     self.draw_room_game(canvas, font, lobby, &mut h);
@@ -1191,9 +1303,17 @@ impl Ui {
             None => {
                 if let Some(game) = &ctx.game {
                     self.draw_osd(canvas, font, game);
+                    if !game.netplay {
+                        self.draw_unlock(canvas, font);
+                    }
                 }
                 if input.menu_hold > 0.0 {
-                    self.draw_hold(canvas, font, input.menu_hold);
+                    self.draw_hold(canvas, font, self.t(S::Menu), input.menu_hold);
+                } else if input.load_hold > 0.0 {
+                    if let Some((slot, _)) = ctx.game.as_ref().and_then(|g| g.save_slot) {
+                        let label = format!("{}: {} {}", self.t(S::LoadState), self.t(S::Slot), slot + 1);
+                        self.draw_hold(canvas, font, &label, input.load_hold);
+                    }
                 }
             }
         }
@@ -1231,6 +1351,13 @@ impl Ui {
             _ => (if visible { 214 } else { 224 }, visible),
         };
         self.draw_toasts(canvas, font, base, solid);
+        if self.transferring() {
+            h.clear();
+            canvas.dim(0.55);
+            font.draw_centered(canvas, 116, self.t(S::ProgressBusy), WHITE, 1);
+            self.regions = h;
+            return;
+        }
         if visible && !osk_shown {
             self.draw_hints(canvas, font, ctx, input.hint_kind, top, &mut h);
         }
@@ -1240,8 +1367,16 @@ impl Ui {
     // -----------------------------------------------------------------------------------------
     // Update helpers
 
-    fn t(&self, s: S) -> &'static str {
+    pub(crate) fn t(&self, s: S) -> &'static str {
         self.lang.tr(s)
+    }
+
+    fn net_units(&self) -> NetUnits {
+        if self.lang == Lang::Ru {
+            NetUnits { second: 'с', millis: "мс", frame: 'к' }
+        } else {
+            NetUnits { second: 's', millis: "ms", frame: 'f' }
+        }
     }
 
     /// Age of a save for the pause menu ("5 min ago"); under a minute counts as 1 min.
@@ -1409,12 +1544,13 @@ impl Ui {
     }
 
     fn open_field(&mut self, field: Field, prefill: String) {
-        self.field_all = matches!(field, Field::Rename(_)) && !prefill.is_empty();
+        self.field_all = matches!(field, Field::Rename(_) | Field::AchievementUser) && !prefill.is_empty();
         self.field = prefill;
         self.push(Screen::Field(field));
         self.open_osk(match field {
             Field::Addr => Charset::Address,
-            Field::Nick | Field::Search | Field::Rename(_) | Field::Company => Charset::Nickname,
+            Field::Nick | Field::Search | Field::Rename(_) | Field::Company | Field::AchievementUser => Charset::Nickname,
+            Field::AchievementPassword => Charset::Password,
             Field::Server => Charset::Url,
         });
     }
@@ -1531,6 +1667,10 @@ impl Ui {
                 })
             }
             cards::Action::Rescan => (!ctx.scanning).then_some(UiAction::Rescan),
+            cards::Action::Folders => {
+                self.open_rom_folders(&ctx.config.rom_dirs);
+                None
+            }
             cards::Action::Back => {
                 self.pop();
                 None
@@ -1576,9 +1716,19 @@ impl Ui {
         let menu = self.menu.take()?;
         let name = cards::shown_name(menu.key, &menu.name, &self.shelf, &self.art);
         match self.menu_rows(&menu)[menu.sel] {
+            S::Remap => {
+                self.open_remap(&crate::config::config_dir(), menu.key, &name);
+                None
+            }
             S::MenuPlayOnline => menu.online.map(UiAction::HostRoom),
             S::MenuFavAdd | S::MenuFavRemove => {
                 self.shelf.toggle_favourite(menu.key);
+                None
+            }
+            title @ (S::ExportProgress | S::ImportProgress) => {
+                self.choose_folder(title, move |folder| {
+                    UiAction::TransferProgress(crate::app::progress::Transfer::new(menu.key, folder, title == S::ImportProgress))
+                });
                 None
             }
             S::MenuRename => {
@@ -1595,10 +1745,11 @@ impl Ui {
                 self.toast(&msg);
                 None
             }
-            _ => {
+            S::MenuDelete => {
                 self.ask_delete(menu.path, &menu.name);
                 None
             }
+            _ => unreachable!("not a game menu action"),
         }
     }
 
@@ -1611,8 +1762,7 @@ impl Ui {
         self.ask(S::DeleteTitle, lines, Confirm { action: UiAction::DeleteRom(path), yes: S::AnswerForGood, no: S::Cancel });
     }
 
-    /// The rows of game menu `m`, in order: "Play online" (solo library only), favourite,
-    /// rename, hide, delete.
+    /// Put library actions before game preferences and keep file deletion last.
     fn menu_rows(&self, m: &GameMenu) -> Vec<S> {
         let mut rows = Vec::with_capacity(m.rows());
         if m.online.is_some() {
@@ -1621,7 +1771,7 @@ impl Ui {
         rows.push(if self.shelf.is_favourite(m.key) { S::MenuFavRemove } else { S::MenuFavAdd });
         rows.push(S::MenuRename);
         rows.push(if self.shelf.is_hidden(m.key) { S::MenuUnhide } else { S::MenuHide });
-        rows.push(S::MenuDelete);
+        rows.extend([S::Remap, S::ExportProgress, S::ImportProgress, S::MenuDelete]);
         rows
     }
 
@@ -1720,10 +1870,13 @@ impl Ui {
                 self.field.pop();
             }
         } else if nav.back {
+            self.field = String::new();
             self.pop();
             return None;
         }
         let max = match field {
+            Field::AchievementUser => 64,
+            Field::AchievementPassword => 256,
             Field::Nick => NICK_MAX,
             Field::Company => party::NAME_MAX,
             Field::Search => 24,
@@ -1744,8 +1897,17 @@ impl Ui {
         if !nav.confirm {
             return None;
         }
+        if field == Field::AchievementPassword {
+            // Whitespace can be part of a password. Do not copy it to a display string.
+            return self.achievement_password();
+        }
         let value = self.field.trim().to_string();
         match field {
+            Field::AchievementUser => {
+                self.achievement_username(value);
+                None
+            }
+            Field::AchievementPassword => unreachable!(),
             Field::Company => {
                 if value.is_empty() {
                     return None;
@@ -1757,7 +1919,7 @@ impl Ui {
                         Some(UiAction::SelectCompany(id))
                     }
                     Err(_) => {
-                        self.error(if self.lang == Lang::Ru { "Не удалось сохранить группу" } else { "Could not save group" });
+                        self.error(self.t(S::GroupFailed));
                         None
                     }
                 }
@@ -1798,7 +1960,7 @@ impl Ui {
     fn settings_items(&self, cfg: &Config) -> Vec<Item> {
         let onoff = |b: bool| self.t(if b { S::On } else { S::Off }).to_string();
         vec![
-            Item::value(self.t(S::Nick), trunc(&cfg.nickname, 11), false),
+            Item::named(self.t(S::Nick), &cfg.nickname, 11),
             Item::value(self.t(S::Fullscreen), onoff(cfg.fullscreen), true),
             Item::value(self.t(S::Scale), format!("{}x", cfg.scale), true),
             Item::value(
@@ -1834,7 +1996,7 @@ impl Ui {
             ),
             Item::value(self.t(S::Ambient), onoff(cfg.ambient), true),
             Item::value(self.t(S::Volume), format!("{}%", (cfg.volume * 100.0).round() as u32), true),
-            Item::value(self.t(S::Language), if self.lang == Lang::Ru { "Русский" } else { "English" }.to_string(), true),
+            Item::value(self.t(S::Language), self.lang.name().to_string(), true),
             Item::value(self.t(S::Advanced), ">".to_string(), false),
         ]
     }
@@ -1846,7 +2008,7 @@ impl Ui {
             Some(d) => d.to_string(),
         };
         vec![
-            Item::value(self.t(S::Server), trunc(server, 11), false),
+            Item::named(self.t(S::Server), server, 11),
             Item::value(self.t(S::ForceRelay), self.t(if cfg.force_relay { S::On } else { S::Off }).to_string(), true),
             Item::new(self.t(S::NetCheck)),
             Item::value(self.t(S::FastForward), self.t(if cfg.ff_toggle { S::FfToggle } else { S::FfHold }).to_string(), true),
@@ -1864,6 +2026,8 @@ impl Ui {
             Item::value(self.t(S::OnlineArt), self.t(if cfg.online_art { S::On } else { S::Off }).to_string(), true),
             Item::value(self.t(S::InputDelay), delay, true),
             Item::value(self.t(S::RunAhead), self.t(if cfg.run_ahead { S::On } else { S::Off }).to_string(), true),
+            Item::new(self.t(S::Achievements)),
+            Item::new(self.t(S::CloudSync)),
         ]
     }
 
@@ -1935,7 +2099,7 @@ impl Ui {
                 changed.then_some(UiAction::ConfigChanged)
             }
             _ => {
-                self.lang = if self.lang == Lang::Ru { Lang::En } else { Lang::Ru };
+                self.set_lang(self.lang.cycle(delta));
                 cfg.lang = Some(self.lang.code().to_string());
                 Some(UiAction::ConfigChanged)
             }
@@ -1947,7 +2111,7 @@ impl Ui {
             self.pop();
             return None;
         }
-        let confirm = self.menu_step(Screen::Advanced, 9, nav);
+        let confirm = self.menu_step(Screen::Advanced, 11, nav);
         let cfg = &mut *ctx.config;
         match self.sel[Screen::Advanced.slot()] {
             0 => {
@@ -1994,6 +2158,8 @@ impl Ui {
                 cfg.run_ahead = !cfg.run_ahead;
                 Some(UiAction::ConfigChanged)
             }
+            9 if confirm.is_some() => self.open_achievements(),
+            10 if confirm.is_some() => self.open_cloud(),
             _ => None,
         }
     }
@@ -2052,9 +2218,8 @@ impl Ui {
             i if i < base => self.open_field(Field::Company, String::new()),
             i => {
                 let peer = Self::host_candidates(lobby).nth(i.checked_sub(base)?)?;
-                let title = if self.lang == Lang::Ru { "Передать комнату?" } else { "Transfer host?" };
                 self.modal = Some(Modal {
-                    title: title.into(),
+                    title: self.t(S::TransferHost).into(),
                     lines: vec![trunc(&peer.name, 24)],
                     confirm: Some(Confirm { action: UiAction::TransferHost(peer.id), yes: S::Ok, no: S::Back }),
                     sel: 1,
@@ -2065,24 +2230,22 @@ impl Ui {
     }
 
     fn draw_room_game(&self, c: &mut Canvas, f: &mut Font, lobby: &LobbyStatus, h: &mut Vec<(Area, Hit)>) {
-        let ru = self.lang == Lang::Ru;
         let game = lobby.rom_name.as_deref().unwrap_or_default();
         f.draw_centered(c, 24, &trunc(game, 30), WHITE, 1);
-        let mut items = vec![Item::new(if ru { "Сменить игру" } else { "Change game" })];
+        let mut items = vec![Item::new(self.t(S::SwitchGame))];
         if !lobby.regrouped {
             if self.room_game_rows(lobby) == 3 {
                 let group = match lobby.company_id {
-                    0 => (if ru { "Общая" } else { "Default" }).to_owned(),
+                    0 => self.t(S::DefaultGroup).to_owned(),
                     id => self.groups.name(id).map(str::to_owned).unwrap_or_else(|| format!("#{id:08x}")),
                 };
-                items.push(Item::value(if ru { "Группа" } else { "Group" }, group, true));
+                items.push(Item::value(self.t(S::Group), group, true));
             }
-            items.push(Item::new(if ru { "Новая группа" } else { "New group" }));
-            let note = if ru { "У каждой группы свои сохранения" } else { "Each group has its own saves" };
-            f.draw_centered(c, 40, note, SEC, 1);
+            items.push(Item::new(self.t(S::AddGroup)));
+            f.draw_centered(c, 40, self.t(S::GroupNote), SEC, 1);
         }
         for peer in Self::host_candidates(lobby) {
-            items.push(Item::value(if ru { "Передать" } else { "Make host" }, trunc(&peer.name, 15), false));
+            items.push(Item::named(self.t(S::MakeHost), &peer.name, 15));
         }
         Self::draw_rows(c, f, &items, self.sel[Screen::RoomGame.slot()], 68, 20, h);
     }
@@ -2181,10 +2344,23 @@ impl Ui {
         if let Some(v) = &self.update {
             f.draw_centered(c, 70, &self.t(S::UpdatingTo).replace("{name}", v), ACCENT, 1);
         }
-        let items: Vec<Item> = MAIN_ITEMS.iter().map(|s| Item::new(self.t(*s))).collect();
+        let rows = self.main_items();
+        let items = self.home_rows.get_or_init(|| {
+            rows.iter().map(|&s| {
+                if let (S::Rejoin, Some((room, watching))) = (s, &self.rejoin) {
+                    return Item::value(self.t(if *watching { S::RejoinWatch } else { s }), room.code.clone(), false);
+                }
+                Item::new(self.t(s))
+            }).collect()
+        });
         let selected = self.sel[Screen::Main.slot()];
-        Self::draw_rows(c, f, &items, selected, 88, 16, h);
-        let hint = match MAIN_ITEMS[selected] {
+        let step = if self.rejoin.is_some() { MIN_TAP } else { 16 };
+        Self::draw_rows(c, f, items, selected, 88, step, h);
+        let hint = match rows[selected] {
+            S::Rejoin => {
+                f.draw_centered(c, 192, self.lang.net_error(&NetError::Disconnected)[0], SEC, 1);
+                return;
+            }
             S::CreateRoom | S::PlaySolo if ctx.library.is_empty() && ctx.scanning => S::Scanning,
             S::CreateRoom | S::PlaySolo if ctx.library.is_empty() => S::HomeAddGames,
             S::CreateRoom => S::HomeHost,
@@ -2346,7 +2522,9 @@ impl Ui {
 
     fn draw_field(&self, c: &mut Canvas, f: &mut Font, field: Field) {
         let title = match field {
-            Field::Company => if self.lang == Lang::Ru { "Название группы" } else { "Group name" },
+            Field::AchievementUser => self.t(S::RaUsername),
+            Field::AchievementPassword => self.t(S::RaPassword),
+            Field::Company => self.t(S::GroupName),
             Field::Addr => self.t(S::AddrTitle),
             Field::Nick => self.t(S::NickTitle),
             Field::Server => self.t(S::ServerTitle),
@@ -2363,13 +2541,18 @@ impl Ui {
         c.fill_rect(8, 70, 240, 20, PANEL);
         c.rect(8, 70, 240, 20, ACCENT);
         // Show the tail when the text is longer than the box (28 columns incl. the caret).
-        let chars: Vec<char> = self.field.chars().collect();
-        let shown: String = chars[chars.len().saturating_sub(27)..].iter().collect();
+        let shown = if field == Field::AchievementPassword {
+            &"***************************"[..self.field.chars().take(27).count()]
+        } else {
+            let from = self.field.char_indices().rev().nth(26).map_or(0, |(i, _)| i);
+            &self.field[from..]
+        };
+        let width = f.width(shown, 1);
         if self.field_all {
-            c.fill_rect(14, 74, f.width(&shown, 1) + 4, 12, ACCENT);
+            c.fill_rect(14, 74, width + 4, 12, ACCENT);
         }
-        f.draw(c, 16, 76, &shown, WHITE, 1);
-        f.draw(c, 16 + f.width(&shown, 1), 76, "_", ACCENT, 1);
+        f.draw(c, 16, 76, shown, WHITE, 1);
+        f.draw(c, 16 + width, 76, "_", ACCENT, 1);
     }
 
     fn draw_settings(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, h: &mut Vec<(Area, Hit)>) {
@@ -2431,7 +2614,7 @@ impl Ui {
             return;
         }
         // Only suggest the left trigger: face buttons could start or leave the room.
-        let label = if self.lang == Lang::Ru { "Тест:" } else { "Test:" };
+        let label = self.t(S::PadTest);
         let y = 214;
         let mut x = (256 - f.width(label, 1) - self.pad_lights.len().min(4) as i32 * 50) / 2;
         f.draw(c, x, y, label, SEC, 1);
@@ -2533,7 +2716,7 @@ impl Ui {
                         right.push(((if route == RouteKind::Direct { "P2P" } else { "relay" }).to_string(), SEC));
                     }
                     if let Some(ms) = p.rtt_ms {
-                        right.push((format!("{ms} ms"), ping_color(ms)));
+                        right.push((format!("{ms} {}", self.net_units().millis), ping_color(ms)));
                     }
                 } else {
                     right.push(match p.rom {
@@ -2581,11 +2764,10 @@ impl Ui {
             .iter()
             .map(|row| match row {
                 RoomRow::Game => {
-                    let label = if self.lang == Lang::Ru { "Игра и группа" } else { "Game / group" };
                     let game = lobby.rom_name.as_deref().unwrap_or_default();
                     match self.groups.name(lobby.company_id) {
                         Some(name) => Item::value(&trunc(game, 13), trunc(name, 12), false),
-                        None => Item::value(label, trunc(game, 12), false),
+                        None => Item::named(self.t(S::GameGroup), game, 12),
                     }
                 }
                 RoomRow::Resume => self.resume_item(),
@@ -2631,27 +2813,27 @@ impl Ui {
 
     fn draw_pause(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, h: &mut Vec<(Area, Hit)>) {
         let netplay = ctx.game.as_ref().is_some_and(|g| g.netplay);
-        let top = if netplay { 12 } else { 32 };
+        let top = if netplay { 12 } else { 8 };
         f.draw_centered(c, top, self.t(if netplay { S::Menu } else { S::Paused }), WHITE, 2);
         if let Some(g) = &ctx.game {
-            f.draw_centered(c, top + 24, &trunc(g.rom_name, 30), SEC, 1);
+            let title = if netplay { trunc(g.rom_name, 30) } else { self.pause_achievement_title(g.rom_name) };
+            f.draw_centered(c, top + 24, &title, SEC, 1);
         }
         if netplay {
             f.draw_centered(c, 50, self.t(S::NetRunning), WARN, 1);
-            if let Some(stats) = ctx.game.as_ref().and_then(|g| g.stats) {
-                let line = match self.lang {
-                    Lang::Ru => format!("10с: пауз {} откатов {} до {}к", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
-                    Lang::En => format!("10s: {} stalls {} rolls max {}f", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
-                };
-                let line = if f.width(&line, 1) > 240 {
-                    match self.lang {
-                        Lang::Ru => format!("Пауз {} откатов {} до {}к", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
-                        Lang::En => format!("{} stalls {} rolls max {}f", stats.stalls_10s, stats.rollbacks_10s, stats.max_depth_10s),
-                    }
+            if self.toasts.is_empty() && let Some(stats) = ctx.game.as_ref().and_then(|g| g.stats) {
+                let units = self.net_units();
+                let mut line = String::with_capacity(48);
+                let _ = write!(line, "10{}: {} {}", units.second, self.t(S::StallsLabel), stats.stalls_10s);
+                let split = line.len();
+                let _ = write!(line, " {} {} {} {}{}", self.t(S::RollsLabel), stats.rollbacks_10s, self.t(S::MaxLabel), stats.max_depth_10s, units.frame);
+                // Keep the time window visible, even with long labels or busy counters.
+                if f.width(&line, 1) > 240 {
+                    f.draw_centered(c, 205, &line[..split], SEC, 1);
+                    f.draw_centered(c, 215, &line[split + 1..], SEC, 1);
                 } else {
-                    line
-                };
-                f.draw_centered(c, 211, &line, SEC, 1);
+                    f.draw_centered(c, 211, &line, SEC, 1);
+                }
             }
         }
         let list = pause_items(ctx.game.as_ref());
@@ -2662,12 +2844,16 @@ impl Ui {
                     let when = at.map_or_else(|| self.t(S::SlotEmpty).to_string(), |at| self.save_age(at, SystemTime::now()));
                     Item::value(&format!("{} {}", self.t(S::Slot), slot + 1), when, true)
                 }
+                (S::SaveState | S::LoadState, _) if kind.is_none() => {
+                    let key = if *s == S::SaveState { "F5" } else { "F7" };
+                    Item::new(&format!("{} ({key})", self.t(*s)))
+                }
                 (S::SaveAll, _) => Item { disabled: !ctx.game.as_ref().is_some_and(|g| g.can_save), ..Item::new(self.t(S::SaveAll)) },
                 (S::LoadAll, _) => Item { disabled: !ctx.game.as_ref().is_some_and(|g| g.can_save && g.can_load), ..Item::new(self.t(S::LoadAll)) },
                 _ => Item::new(self.t(*s)),
             })
             .collect();
-        let (y0, step) = if netplay { (70, 15) } else { (74, 14) };
+        let (y0, step) = if netplay { (70, 15) } else { (50, 14) };
         Self::draw_rows(c, f, &items, self.sel[Screen::Pause.slot()].min(items.len() - 1), y0, step, h);
         if netplay {
             // Separate shared game actions, local clips and leaving the game.
@@ -2683,22 +2869,26 @@ impl Ui {
         if let Some(thumb) = ctx.game.as_ref().filter(|g| !g.netplay).and_then(|g| g.slot_thumb) {
             let (w, h) = (slots::THUMB_W, slots::THUMB_H);
             let x = 247 - w as i32;
-            c.rect(x - 1, 109, w as i32 + 2, h as i32 + 2, SEC);
-            c.blit(x, 110, w, h, thumb);
+            let y = y0 + 2 * step;
+            c.rect(x - 1, y - 1, w as i32 + 2, h as i32 + 2, SEC);
+            c.blit(x, y, w, h, thumb);
         }
         if !netplay {
-            // The keys of the device used last, like the hint bar: both sets do not fit a line.
-            let keys = kind.map_or(["Backspace", "Tab"], triggers);
-            for (i, (s, k)) in [S::HintRewind, S::HintFastForward].iter().zip(keys).enumerate() {
-                f.draw_centered(c, 184 + i as i32 * 12, &self.t(*s).replace("{keys}", k), SEC, 1);
-            }
             if let Some(kind) = kind {
-                let key = match kind {
-                    PadKind::PlayStation => "Share",
-                    PadKind::Nintendo => "-",
-                    PadKind::Xbox | PadKind::SteamDeck => "View",
-                    PadKind::Generic => "Back",
+                let (key, left, right) = match kind {
+                    PadKind::PlayStation => ("Share", "L1", "R1"),
+                    PadKind::Nintendo => ("-", "L", "R"),
+                    PadKind::SteamDeck => ("View", "L1", "R1"),
+                    PadKind::Xbox => ("View", "LB", "RB"),
+                    PadKind::Generic => ("Back", "LB", "RB"),
                 };
+                let save = format!("{}: {key}+{right}", self.t(S::SaveState));
+                let load = self.t(S::HintLoad).replace("{keys}", &format!("{key}+{left}"));
+                let [lt, rt] = triggers(kind);
+                let speed = format!("{}: {lt}   {}: {rt}", self.t(S::RewindShort), self.t(S::SpeedShort));
+                f.draw_centered(c, 175, &save, SEC, 1);
+                f.draw_centered(c, 186, &load, SEC, 1);
+                f.draw_centered(c, 197, &speed, SEC, 1);
                 let label = self.t(S::HintScreenshot).replace("{keys}", "");
                 let width = f.width(&label, 1);
                 let cap = f.width(key, 1) + 4;
@@ -2710,6 +2900,8 @@ impl Ui {
                 f.draw(c, x + cap + 2, 208, "+", SEC, 1);
                 draw_face(c, x + cap + 12, 208, kind, Face::North);
             } else {
+                f.draw_centered(c, 184, &self.t(S::HintRewind).replace("{keys}", "Backspace"), SEC, 1);
+                f.draw_centered(c, 196, &self.t(S::HintFastForward).replace("{keys}", "Tab"), SEC, 1);
                 f.draw_centered(c, 208, &self.t(S::HintScreenshot).replace("{keys}", "F12"), SEC, 1);
             }
         }
@@ -2733,10 +2925,7 @@ impl Ui {
                 }
             }
             if let Some(ms) = stats.input_to_present_ms {
-                let line = match self.lang {
-                    Lang::Ru => format!("Ввод-кадр ~{ms} мс"),
-                    Lang::En => format!("Input-frame ~{ms} ms"),
-                };
+                let line = format!("{} ~{ms} {}", self.t(S::FrameLatency), self.net_units().millis);
                 let w = f.width(&line, 1);
                 let x = 250 - w;
                 let y = 4 + stats.peers.len() as i32 * 10;
@@ -2815,7 +3004,7 @@ impl Ui {
         let dash = || ("-".to_string(), ERR);
         [
             match &d.server {
-                Ok(rtt) => (format!("{} ms", rtt.as_millis()), OK),
+                Ok(rtt) => (format!("{} {}", rtt.as_millis(), self.net_units().millis), OK),
                 Err(_) => (self.t(S::Unreachable).to_string(), ERR),
             },
             match &d.websocket {
@@ -2832,10 +3021,11 @@ impl Ui {
         ]
     }
 
-    fn draw_hold(&self, c: &mut Canvas, f: &mut Font, progress: f32) {
-        let (w, x, y) = (96, 80, 112);
+    fn draw_hold(&self, c: &mut Canvas, f: &mut Font, label: &str, progress: f32) {
+        let w = 96.max(f.width(label, 1) + 8);
+        let (x, y) = ((256 - w) / 2, 112);
         c.fill_rect(x - 4, y - 16, w + 8, 30, SHADE);
-        f.draw_centered(c, y - 12, self.t(S::Menu), WHITE, 1);
+        f.draw_centered(c, y - 12, label, WHITE, 1);
         c.rect(x, y, w, 8, WHITE);
         c.fill_rect(x + 1, y + 1, ((w - 2) as f32 * progress.clamp(0.0, 1.0)) as i32, 6, ACCENT);
     }
@@ -2916,12 +3106,14 @@ impl Ui {
     fn draw_hints(&self, c: &mut Canvas, f: &mut Font, ctx: &UiCtx, kind: Option<PadKind>, top: Option<Screen>, h: &mut Vec<(Area, Hit)>) {
         let library = self.modal.is_none() && self.menu.is_none() && matches!(top, Some(Screen::Picker(_)));
         let entries: Vec<(Glyph, Option<S>)> = if let Some(Screen::Picker(purpose)) = top.filter(|_| library) {
-            if self.cards.rescan_selected() {
-                if ctx.scanning {
-                    vec![(Glyph::Back, Some(S::Back))]
-                } else {
-                    vec![(Glyph::Confirm, Some(S::Rescan)), (Glyph::Back, Some(S::Back))]
+            if self.cards.folders_focused() {
+                vec![(Glyph::Confirm, Some(S::Select)), (Glyph::Back, Some(S::Back))]
+            } else if self.cards.rescan_selected() {
+                let mut hints = vec![(Glyph::Options, Some(S::Folders)), (Glyph::Back, Some(S::Back))];
+                if !ctx.scanning {
+                    hints.insert(0, (Glyph::Confirm, Some(S::Rescan)));
                 }
+                hints
             } else if let Some(i) = self.cards.selected() {
                 let hints = Self::library_hints(purpose);
                 // Unsupported games still have a file menu, but no launch action.
@@ -2938,6 +3130,9 @@ impl Ui {
             } else {
                 match top {
                     None => return,
+                    Some(Screen::Main) if self.main_items()[self.sel[Screen::Main.slot()]] == S::Rejoin => {
+                        vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::ForgetRoom)]
+                    }
                     Some(Screen::Main) => vec![(Glyph::Confirm, S::Select)],
                     Some(Screen::Picker(_)) => unreachable!("the library's hints and its menu's are chosen above"),
                     Some(Screen::Code) => vec![(Glyph::Confirm, if self.watch_selected() { S::Watch } else { S::Join }), (Glyph::Back, S::Back)],
@@ -2947,13 +3142,20 @@ impl Ui {
                     Some(Screen::Settings) if self.sel[Screen::Settings.slot()] == 9 => {
                         vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)]
                     }
-                    Some(Screen::Advanced) if self.sel[Screen::Advanced.slot()] == 2 => {
+                    Some(Screen::Advanced) if matches!(self.sel[Screen::Advanced.slot()], 2 | 9 | 10) => {
                         vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)]
                     }
                     Some(screen @ (Screen::Settings | Screen::Advanced)) if self.on_text_row(screen) => {
                         vec![(Glyph::Confirm, S::Edit), (Glyph::Back, S::Back)]
                     }
                     Some(Screen::Settings | Screen::Advanced) => vec![(Glyph::LeftRight, S::Change), (Glyph::Back, S::Back)],
+                    Some(Screen::Cloud) if matches!(self.cloud, cloud::Page::Reading) => vec![(Glyph::Back, S::Cancel)],
+                    Some(Screen::Cloud) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
+                    Some(Screen::Achievements) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
+                    Some(Screen::Remap) if self.sel[Screen::Remap.slot()] == crate::app::remap::BUTTONS => {
+                        vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)]
+                    }
+                    Some(Screen::Remap) => vec![(Glyph::LeftRight, S::Change), (Glyph::Back, S::Back)],
                     Some(Screen::NetCheck) if self.diag_running => vec![(Glyph::Back, S::Back)],
                     Some(Screen::NetCheck) => vec![(Glyph::Confirm, S::Recheck), (Glyph::Back, S::Back)],
                     Some(Screen::Lobby) => {
@@ -2977,18 +3179,22 @@ impl Ui {
                     {
                         vec![(Glyph::LeftRight, S::Change), (Glyph::Back, S::Back)]
                     }
+                    Some(Screen::Folders) if !self.folder_choices_ready() => vec![(Glyph::Back, S::Back)],
+                    Some(Screen::Folders) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
                     Some(Screen::ByIp | Screen::RoomGame) => vec![(Glyph::Confirm, S::Select), (Glyph::Back, S::Back)],
                 }
             };
             plain.into_iter().map(|(g, s)| (g, Some(s))).collect()
         };
         let y = 231;
-        // The library's entries sit closer, and keyboard keys show as pictograms there, so all
-        // four fit with every pad and the keyboard.
-        let (gap, space, right) = if library {
+        // Compact keyboard glyphs leave room for all four library actions and for
+        // the translated viewer status to the right of the watch controls.
+        let watching = matches!(top, Some(Screen::Watch(_)));
+        let compact = library || watching;
+        let (gap, space, right) = if watching {
+            (4, 2, 192)
+        } else if library {
             (4, 2, 252)
-        } else if matches!(top, Some(Screen::Watch(_))) {
-            (8, 4, 192)
         } else {
             (12, 4, 250)
         };
@@ -2996,7 +3202,7 @@ impl Ui {
         for (glyph, s) in entries {
             let label = s.map(|s| self.t(s));
             let lw = label.map_or(7, |l| f.width(l, 1));
-            let gw = glyph_width(f, kind, glyph, library);
+            let gw = glyph_width(f, kind, glyph, compact);
             if x + gw + space + lw > right {
                 break;
             }
@@ -3020,7 +3226,7 @@ impl Ui {
                 }
                 h.push((a, Hit::Key(*key)));
             }
-            draw_glyph(c, f, x, y, kind, glyph, library);
+            draw_glyph(c, f, x, y, kind, glyph, compact);
             x += gw + space;
             match label {
                 Some(l) => f.draw(c, x, y, l, SEC, 1),
@@ -3038,6 +3244,11 @@ impl Ui {
             t.1 -= secs;
         }
         self.toasts.retain(|t| t.1 > 0.0);
+        self.tick_achievements(secs);
+        // A dropped ROM or invite can replace a field without a Back press.
+        if !self.field.is_empty() && !matches!(self.stack.last(), Some(Screen::Field(_))) {
+            self.field = String::new();
+        }
         for ev in &input.pad_events {
             let msg = match ev {
                 PadEvent::Connected(p) => match p.slot {
@@ -3159,7 +3370,7 @@ const KEY_ENTER: [u8; 7] = [0b0000001, 0b0000001, 0b0010001, 0b0110001, 0b111111
 const KEY_SPACE: [u8; 7] = [0, 0, 0, 0b1000001, 0b1000001, 0b1111111, 0];
 const KEY_TAB: [u8; 7] = [0b0000001, 0b0001001, 0b0001101, 0b1111111, 0b0001101, 0b0001001, 0b0000001];
 
-/// A keyboard key drawn as a pictogram in the library's tight hint bar: Enter, Space, Tab.
+/// A keyboard key drawn as a pictogram in a compact hint bar: Enter, Space, Tab.
 fn key_icon(kind: Option<PadKind>, glyph: Glyph, compact: bool) -> Option<&'static [u8; 7]> {
     match (compact, kind, glyph) {
         (true, None, Glyph::Confirm) => Some(&KEY_ENTER),
@@ -3357,6 +3568,115 @@ mod tests {
     }
 
     #[test]
+    fn ui_folders_empty_library_remove_only_the_chosen_path() {
+        let mut cfg = Config { rom_dirs: vec!["/one".into(), "/two".into()], ..Config::default() };
+        let mut c = ctx(&mut cfg, &[], None);
+        c.scanning = true;
+        let mut ui = library(Purpose::Host);
+        ui.update(&nav(|n| n.options = true), &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::Folders));
+        redraw(&mut ui, &c);
+        ui.update(&tap(80, 80), &mut c, DT);
+        // Safest option is selected first. Back restores focus on the same path.
+        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+        assert_eq!(c.config.rom_dirs.len(), 2);
+        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::ConfigChanged));
+        assert_eq!(c.config.rom_dirs, vec![PathBuf::from("/one")]);
+        assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Host)));
+    }
+
+    #[test]
+    fn ui_folders_header_tap_never_starts_the_selected_game() {
+        let mut cfg = Config { rom_dirs: vec!["/one".into()], ..Config::default() };
+        let lib = games(3);
+        let mut c = ctx(&mut cfg, &lib, None);
+        let mut ui = library(Purpose::Solo);
+        ui.update(&nav(|n| n.up = true), &mut c, DT);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(12, 231), &mut c, DT), None);
+        assert_eq!(ui.stack.last(), Some(&Screen::Folders));
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(184, 6), &mut c, DT), None);
+        assert_eq!(ui.stack.last(), Some(&Screen::Folders));
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_folders_snapshots() {
+        let mut font = Font::new();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("run/media/deck/CARD/Emulation/roms");
+        for name in ["arcade", "genesis", "megadrive", "nes", "pcengine", "psx", "saturn", "snes", "wii", "xbox"] {
+            std::fs::create_dir_all(path.join(name)).unwrap();
+        }
+        for lang in Lang::ALL {
+            let code = lang.code();
+            let mut cfg = Config { rom_dirs: vec!["/run/media/deck/CARD/Emulation/roms/nes".into(), "/home/deck/Games/MD".into()], ..Config::default() };
+            let mut ui = Ui::new(lang);
+            ui.show_library();
+            let mut c = ctx(&mut cfg, &[], None);
+            let mut canvas = Canvas::new();
+            for state in ["empty", "list", "remove", "browse"] {
+                match state {
+                    "browse" => {
+                        ui.folders = Some(folders::Picker::at_directory(lang, path.clone()));
+                        ui.sel[Screen::Folders.slot()] = 0;
+                    }
+                    "list" => { ui.update(&nav(|n| n.options = true), &mut c, DT); }
+                    "remove" => {
+                        ui.update(&nav(|n| n.down = true), &mut c, DT);
+                        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+                    }
+                    _ => {}
+                }
+                ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::SteamDeck));
+                write_png(&format!("/tmp/ebobo-folders-{state}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
+    #[test]
+    fn ui_transfer_requires_deliberate_replace_even_when_confirm_repeats() {
+        let mut cfg = Config::default();
+        let lib = games(1);
+        let mut c = ctx(&mut cfg, &lib, None);
+        let mut ui = library(Purpose::Solo);
+        let key = ebobo_art::Key { system: lib[0].system, crc32: lib[0].crc32 };
+        let request = crate::app::progress::Transfer::new(key, PathBuf::from("portable"), true);
+        ui.ask_transfer(request.clone(), 1_794_657_601, 1_794_657_600);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None);
+        assert!(ui.modal.is_none());
+        ui.ask_transfer(request.clone(), 1_794_657_601, 1_794_657_600);
+        ui.update(&nav(|n| n.up = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::TransferProgress(request)));
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_transfer_snapshots() {
+        let mut font = Font::new();
+        let lib = games(3);
+        let mut cfg = Config::default();
+        for lang in Lang::ALL {
+            let code = lang.code();
+            let mut ui = library(Purpose::Solo);
+            ui.set_lang(lang);
+            let mut canvas = Canvas::new();
+            let c = ctx(&mut cfg, &lib, None);
+            for (import, direction) in [(true, "import"), (false, "export")] {
+                let key = ebobo_art::Key { system: lib[0].system, crc32: lib[0].crc32 };
+                let request = crate::app::progress::Transfer::new(key, PathBuf::from("portable"), import);
+                ui.ask_transfer(request, 1_794_657_600, 1_794_225_600);
+                ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::SteamDeck));
+                write_png(&format!("/tmp/ebobo-transfer-{direction}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
+    #[test]
     fn ui_library_rescan_tile_and_back() {
         let mut cfg = Config::default();
         let lib = games(1);
@@ -3541,6 +3861,101 @@ mod tests {
         assert!(ui.regions.iter().all(|(a, _)| a.h >= MIN_TAP));
     }
 
+    fn dropped_room() -> invite::Invite {
+        invite::Invite { code: "K7QPA".into(), server: Some("https://friends.example/games".into()) }
+    }
+
+    #[test]
+    fn ui_rejoin_keeps_endpoint_after_an_error_and_a_different_code_attempt() {
+        let mut cfg = Config::default();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut ui = Ui::new(Lang::En);
+        ui.show_main();
+        ui.offer_rejoin(dropped_room(), false);
+        assert!(!ui.idle_at_home());
+        let enter = nav(|n| n.confirm = true);
+        let join = Some(UiAction::JoinRoom(dropped_room()));
+        assert_eq!(ui.update(&InputFrame::default(), &mut c, DT), None);
+        assert_eq!(ui.update(&enter, &mut c, DT), join);
+        ui.show_lobby();
+        ui.show_main();
+        ui.net_error(&NetError::RoomFull);
+        assert_eq!(ui.update(&enter, &mut c, DT), None, "dismissal does not retry");
+        assert_eq!(ui.update(&pad(|n| n.confirm = true), &mut c, DT), join);
+
+        // A failed manual join has its own prefill, not the rejoin destination.
+        for _ in 0..2 {
+            ui.update(&nav(|n| n.down = true), &mut c, DT);
+        }
+        ui.update(&enter, &mut c, DT);
+        let paste = InputFrame { paste: Some("ABCDE".into()), ..InputFrame::default() };
+        ui.update(&paste, &mut c, DT);
+        assert_eq!(ui.update(&enter, &mut c, DT), Some(UiAction::JoinRoom(invite::Invite { code: "ABCDE".into(), server: None })));
+        ui.show_main();
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(240, 90), &mut c, DT), join);
+        ui.show_lobby();
+        ui.forget_room();
+        ui.show_main();
+        assert!(ui.idle_at_home());
+        assert_eq!(ui.update(&enter, &mut c, DT), None);
+        assert_eq!(ui.stack.last(), Some(&Screen::Code));
+        assert_eq!(ui.code_string(), "_____");
+    }
+
+    #[test]
+    fn ui_rejoin_respects_role_focus_and_dismissal() {
+        let mut cfg = Config::default();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut ui = Ui::new(Lang::Ru);
+        ui.show_main();
+        ui.offer_rejoin(dropped_room(), true);
+        let up = pad(|n| n.up = true);
+        let enter = pad(|n| n.confirm = true);
+        ui.update(&up, &mut c, DT);
+        assert_eq!(ui.update(&enter, &mut c, DT), Some(UiAction::Quit));
+        ui.update(&up, &mut c, DT);
+        ui.update(&enter, &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::Settings));
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        ui.update(&enter, &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::Settings), "returning preserves the selected action");
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        redraw(&mut ui, &c);
+        assert!(ui.regions.iter().all(|(a, _)| a.h >= MIN_TAP));
+        assert_eq!(ui.update(&tap(10, 87), &mut c, DT), Some(UiAction::WatchRoom(dropped_room())));
+        redraw(&mut ui, &c);
+        let back = ui.regions.iter().find(|(_, hit)| *hit == Hit::Key(Key::Back)).unwrap().0;
+        assert_eq!(ui.update(&tap(back.x + 2, back.y + 2), &mut c, DT), None);
+        assert!(ui.idle_at_home());
+        redraw(&mut ui, &c);
+        assert_eq!(ui.update(&tap(10, 90), &mut c, DT), None);
+        assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Host)));
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_rejoin_snapshots() {
+        let mut cfg = Config::default();
+        let c = ctx(&mut cfg, &[], None);
+        let mut font = Font::new();
+        for lang in Lang::ALL {
+            let code = lang.code();
+            let mut ui = Ui::new(lang);
+            ui.show_main();
+            ui.set_update(Some("v1.2.3".into()));
+            for (name, watching, input) in [
+                ("room", false, InputFrame::default()),
+                ("watch", true, hint(PadKind::PlayStation)),
+            ] {
+                ui.offer_rejoin(dropped_room(), watching);
+                let mut canvas = Canvas::new();
+                ui.draw(&mut canvas, &mut font, &c, &input);
+                write_png(&format!("/tmp/ebobo-rejoin-{name}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
     #[test]
     fn ui_release_outside_cancels() {
         let mut cfg = Config::default();
@@ -3697,7 +4112,7 @@ mod tests {
         room.rom_name = None;
         let c = ctx(&mut cfg, &[], Some(&room));
         let mut font = Font::new();
-        for lang in [Lang::Ru, Lang::En] {
+        for lang in Lang::ALL {
             let mut ui = Ui::new(lang);
             ui.show_watch(WatchState::Available);
             let mut canvas = Canvas::new();
@@ -3716,7 +4131,8 @@ mod tests {
         let mut cfg = Config::default();
         let mut font = Font::new();
         let mut c = ctx(&mut cfg, &[], None);
-        for (lang, code) in [(Lang::Ru, "ru"), (Lang::En, "en")] {
+        for lang in Lang::ALL {
+            let code = lang.code();
             let mut ui = Ui::new(lang);
             ui.show_main();
             ui.open_code();
@@ -3822,13 +4238,19 @@ mod tests {
     #[test]
     fn ui_settings_language_applies() {
         let mut cfg = Config::default();
-        let mut ui = Ui::new(Lang::Ru);
+        let mut ui = Ui::new(Lang::En);
         ui.stack = vec![Screen::Settings];
         ui.sel[Screen::Settings.slot()] = 8;
         let mut c = ctx(&mut cfg, &[], None);
-        assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), Some(UiAction::ConfigChanged));
-        assert_eq!(ui.lang, Lang::En);
-        assert_eq!(cfg.lang.as_deref(), Some("en"));
+        let right = nav(|n| n.right = true);
+        let left = nav(|n| n.left = true);
+        let forward = Lang::ALL.into_iter().skip(1).chain([Lang::En]);
+        for (input, lang) in forward.map(|l| (&right, l)).chain(Lang::ALL.into_iter().rev().map(|l| (&left, l))) {
+            assert_eq!(ui.update(input, &mut c, DT), Some(UiAction::ConfigChanged));
+            assert_eq!(ui.lang, lang);
+            assert_eq!(c.config.lang.as_deref(), Some(lang.code()));
+            assert_eq!(ui.settings_items(c.config)[8].value.as_deref(), Some(lang.name()));
+        }
     }
 
     #[test]
@@ -4017,7 +4439,7 @@ mod tests {
         let mut cfg = Config::default();
         let mut ui = Ui::new(Lang::Ru);
         ui.show_pause();
-        let solo = |slot| GameView { rom_name: "X", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((slot, None)), slot_thumb: None, can_load: false, can_save: true, host: false, away: false };
+        let solo = |slot| GameView { rom_name: "X", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((slot, None)), slot_thumb: None, can_undo_load: false, can_load: false, can_save: true, host: false, away: false };
         let mut c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(solo(0)), pads: &[], config: &mut cfg, version: "0.1.0" };
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), Some(UiAction::SelectSlot(1)));
@@ -4028,6 +4450,10 @@ mod tests {
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::SaveState));
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::LoadState));
+        assert!(!pause_items(c.game.as_ref()).contains(&S::UndoLoad));
+        c.game.as_mut().unwrap().can_undo_load = true;
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::UndoLoad));
         let now = SystemTime::now();
         assert_eq!(ui.save_age(now - Duration::from_secs(5), now), "1 мин назад");
         assert_eq!(ui.save_age(now - Duration::from_secs(3 * 3600), now), "3 ч назад");
@@ -4040,7 +4466,7 @@ mod tests {
         let names = vec!["A".to_string(), "B".to_string()];
         let mut ui = Ui::new(Lang::Ru);
         ui.show_pause();
-        let game = GameView { rom_name: "X", netplay: true, names: &names, stats: None, notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_load: false, can_save: true, host: false, away: false };
+        let game = GameView { rom_name: "X", netplay: true, names: &names, stats: None, notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_undo_load: false, can_load: false, can_save: true, host: false, away: false };
         let mut c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(game), pads: &[], config: &mut cfg, version: "0.1.0" };
         ui.update(&nav(|n| n.up = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None, "exit must confirm");
@@ -4193,7 +4619,7 @@ mod tests {
     }
 
     fn net_game(names: &[String], can_load: bool) -> GameView<'_> {
-        GameView { rom_name: "X", netplay: true, names, stats: None, notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_load, can_save: true, host: false, away: false }
+        GameView { rom_name: "X", netplay: true, names, stats: None, notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_undo_load: false, can_load, can_save: true, host: false, away: false }
     }
 
     #[test]
@@ -4320,7 +4746,7 @@ mod tests {
     #[test]
     fn ui_settings_rows_after_volume() {
         let mut cfg = Config::default();
-        let mut ui = Ui::new(Lang::Ru);
+        let mut ui = Ui::new(Lang::En);
         ui.stack = vec![Screen::Settings];
         let mut c = ctx(&mut cfg, &[], None);
         for _ in 0..8 {
@@ -4328,7 +4754,7 @@ mod tests {
         }
         assert_eq!(ui.sel[Screen::Settings.slot()], 8);
         assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), Some(UiAction::ConfigChanged));
-        assert_eq!(ui.lang, Lang::En, "row 8 is Language");
+        assert_eq!(ui.lang, Lang::Ru, "row 8 is Language");
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.sel[Screen::Settings.slot()], 9);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None);
@@ -4341,7 +4767,7 @@ mod tests {
     #[test]
     fn ui_deck_keys_toasts_fit() {
         for s in [S::DeckKeys, S::DeckKeysFix] {
-            for lang in [Lang::Ru, Lang::En] {
+            for lang in Lang::ALL {
                 assert!(lang.tr(s).chars().count() <= 30, "toasts are cut at 30");
             }
         }
@@ -4375,7 +4801,7 @@ mod tests {
         ui.stack = vec![Screen::Settings, Screen::Advanced];
         ui.sel[Screen::Advanced.slot()] = 4;
         let items = ui.advanced_items(&cfg);
-        assert_eq!(items.len(), 9);
+        assert_eq!(items.len(), 11);
         let mut c = ctx(&mut cfg, &[], None);
         assert_eq!(ui.update(&nav(|n| n.right = true), &mut c, DT), Some(UiAction::ConfigChanged));
         assert_eq!(c.config.sprite_limit, SpriteLimit::Hardware);
@@ -4508,7 +4934,7 @@ mod tests {
     }
 
     /// The library's hint bar keeps all four entries (no Back) and ends at x ≤ 252 with every
-    /// pad kind and the keyboard, in both languages and for every purpose.
+    /// pad kind and the keyboard, in every language and for every purpose.
     #[test]
     fn ui_library_hints_fit_every_pad() {
         let mut font = Font::new();
@@ -4522,7 +4948,7 @@ mod tests {
             Some(PadKind::Generic),
             None,
         ];
-        for lang in [Lang::Ru, Lang::En] {
+        for lang in Lang::ALL {
             for purpose in [Purpose::Solo, Purpose::Host, Purpose::Direct] {
                 for kind in kinds {
                     let mut ui = Ui::new(lang);
@@ -4579,7 +5005,8 @@ mod tests {
         // Up and down wrap; another options press closes the menu too.
         open_menu(&mut ui, &mut c);
         ui.update(&nav(|n| n.up = true), &mut c, DT);
-        assert_eq!(ui.menu.as_ref().map(|m| m.sel), Some(4));
+        let m = ui.menu.as_ref().unwrap();
+        assert_eq!(ui.menu_rows(m)[m.sel], S::MenuDelete);
         ui.update(&nav(|n| n.down = true), &mut c, DT);
         assert_eq!(ui.menu.as_ref().map(|m| m.sel), Some(0));
         ui.update(&nav(|n| n.options = true), &mut c, DT);
@@ -4637,7 +5064,7 @@ mod tests {
     fn ui_game_menu_hide_toast_fits() {
         let mut cfg = Config::default();
         let lib = [build("Chip 'n Dale - Rescue Rangers 4P (Europe)", 7, 0, Region::Pal)];
-        for lang in [Lang::Ru, Lang::En] {
+        for lang in Lang::ALL {
             let mut ui = Ui::new(lang);
             ui.stack = vec![Screen::Main, Screen::Picker(Purpose::Solo)];
             let mut c = ctx(&mut cfg, &lib, None);
@@ -4724,7 +5151,7 @@ mod tests {
         ask(&mut ui, &mut c);
         ui.update(&nav(|n| n.up = true), &mut c, DT);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::DeleteRom(lib[0].path.clone())));
-        for lang in [Lang::Ru, Lang::En] {
+        for lang in Lang::ALL {
             let lines = delete_lines(lang, "Game 00.nes");
             assert_eq!(lines[0], "Game 00.nes");
             assert!(lines.join(" ").contains(lang.tr(S::DeleteForGood)));
@@ -4780,10 +5207,10 @@ mod tests {
         open_menu(&mut ui, &mut c);
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::HostRoom(lib[1].clone())));
         assert!(ui.menu.is_none());
-        // The picker for hosting keeps its four rows: the first is still the favourite.
+        // The hosting picker starts with favourite, not a second host action.
         let mut ui = library(Purpose::Host);
         open_menu(&mut ui, &mut c);
-        assert_eq!(ui.menu.as_ref().map(GameMenu::rows), Some(4));
+        assert!(!ui.menu_rows(ui.menu.as_ref().unwrap()).contains(&S::MenuPlayOnline));
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), None);
         assert!(ui.shelf.is_favourite(key_of(&lib[0])));
     }
@@ -4821,7 +5248,8 @@ mod tests {
         let mut font = Font::new();
         let mut cfg = Config::default();
         let lib = library_with_builds();
-        for (tag, lang) in [("ru", Lang::Ru), ("en", Lang::En)] {
+        for lang in Lang::ALL {
+            let tag = lang.code();
             let mut ui = Ui::new(lang);
             ui.now_pinned = true;
             ui.now = 1_794_657_600 + 2 * 86_400;
@@ -4855,6 +5283,64 @@ mod tests {
     }
 
     #[test]
+    fn ui_remap_changes_reset_undo_and_save_failure() {
+        use crate::app::remap::{path, Action, Profile};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        let lib = games(1);
+        let mut c = ctx(&mut cfg, &lib, None);
+        let mut ui = library(Purpose::Solo);
+        let key = ebobo_art::Key { system: lib[0].system, crc32: lib[0].crc32 };
+        let file = path(tmp.path(), key);
+        let read = || Profile::load(&file, key.system).unwrap();
+        ui.open_remap(tmp.path(), key, &lib[0].name);
+        ui.update(&nav(|n| n.right = true), &mut c, DT);
+        assert_eq!(read().buttons[0], Action::B);
+        ui.update(&nav(|n| n.up = true), &mut c, DT);
+        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+        assert_eq!(read(), Profile::default());
+        ui.update(&nav(|n| n.confirm = true), &mut c, DT);
+        assert_eq!(read().buttons[0], Action::B);
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Solo)));
+        ui.open_remap(tmp.path(), key, &lib[0].name);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        ui.update(&nav(|n| n.right = true), &mut c, DT);
+        assert!(ui.modal.is_some());
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        std::fs::remove_dir(&file).unwrap();
+        ui.update(&nav(|n| n.right = true), &mut c, DT);
+        assert_eq!(read().buttons[0], Action::TurboA);
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_remap_snapshots() {
+        use ebobo_console::System;
+        let mut font = Font::new();
+        let mut cfg = Config::default();
+        let lib = games(1);
+        let mut c = ctx(&mut cfg, &lib, None);
+        for lang in Lang::ALL {
+            for (system, tag, pad) in [
+                (System::Nes, "nes", PadKind::SteamDeck),
+                (System::MegaDrive, "md", PadKind::PlayStation),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let mut ui = library(Purpose::Solo);
+                ui.set_lang(lang);
+                let key = ebobo_art::Key { system, crc32: 42 };
+                ui.open_remap(tmp.path(), key, "The Long Adventure Across the Ocean");
+                ui.update(&nav(|n| n.right = true), &mut c, DT);
+                let mut canvas = Canvas::new();
+                ui.draw(&mut canvas, &mut font, &c, &hint(pad));
+                write_png(&format!("/tmp/ebobo-remap-{tag}-{}.png", lang.code()), &canvas.px, 256, 240);
+            }
+        }
+    }
+
+    #[test]
     fn ui_backspace_deletes_in_field() {
         let mut cfg = Config::default();
         cfg.last_join_addr = "1.2.3.4:77".into();
@@ -4873,6 +5359,120 @@ mod tests {
         ui.update(&bs, &mut c, DT);
         assert!(ui.wants_text_input(), "backspace must not leave the field");
         assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::JoinDirect("1.2.3.4:7".into())));
+    }
+
+    #[test]
+    fn ui_achievement_login_keeps_password_private() {
+        let mut cfg = Config::default();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut ui = Ui::new(Lang::En);
+        ui.show_main();
+        ui.open_achievements();
+        let confirm = nav(|n| n.confirm = true);
+        ui.update(&confirm, &mut c, DT);
+        let mut username = confirm.clone();
+        username.text = " player ".into();
+        ui.update(&username, &mut c, DT);
+        let mut input = InputFrame { paste: Some(" spaces! ".into()), ..InputFrame::default() };
+        assert!(!format!("{input:?}").contains("spaces"));
+        ui.update(&input, &mut c, DT);
+        let mut font = Font::new();
+        let mut masked = Canvas::new();
+        ui.draw(&mut masked, &mut font, &c, &InputFrame::default());
+        input.paste = None;
+        ui.field = "*********".into();
+        let mut expected = Canvas::new();
+        ui.draw(&mut expected, &mut font, &c, &input);
+        assert!(masked.px == expected.px);
+        ui.field = " spaces! ".into();
+        assert_eq!(ui.update(&confirm, &mut c, DT), Some(UiAction::AchievementLogin));
+        let (user, password) = ui.take_achievement_login();
+        assert_eq!(user, "player");
+        assert!(password == " spaces! ");
+        assert!(ui.field.is_empty());
+        ui.achievement_event(crate::app::AchievementEvent::LoginFailed);
+        ui.update(&confirm, &mut c, DT);
+        ui.update(&confirm, &mut c, DT);
+        assert!(ui.field.is_empty());
+        assert_eq!(ui.stack.last(), Some(&Screen::Field(Field::AchievementPassword)));
+        ui.update(&InputFrame { text: "secret".into(), ..Default::default() }, &mut c, DT);
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        assert!(ui.field.is_empty());
+    }
+
+    #[test]
+    fn ui_achievement_progress_follows_solo_game_and_sign_out() {
+        use crate::app::AchievementEvent;
+        let mut cfg = Config::default();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut ui = Ui::new(Lang::Ru);
+        ui.show_main();
+        ui.achievement_event(AchievementEvent::LoggedIn);
+        assert!(!ui.idle_at_home(), "relaunch would discard the signed-in session");
+        ui.achievement_game_started();
+        ui.achievement_event(AchievementEvent::Loaded { title: "Test".into(), unlocked: 10, total: 12 });
+        ui.achievement_event(AchievementEvent::Unlocked { title: "One".into(), points: 1 });
+        ui.achievement_event(AchievementEvent::Unlocked { title: "Two".into(), points: 2 });
+        assert!(ui.pause_achievement_title("Test").ends_with("12/12"));
+        ui.achievement_game_ended();
+        ui.achievement_game_started();
+        assert_eq!(ui.pause_achievement_title("Next"), "Next");
+        ui.achievement_game_ended();
+        ui.open_achievements();
+        ui.update(&nav(|n| n.down = true), &mut c, DT);
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::AchievementLogout));
+        ui.achievement_logout();
+        ui.update(&nav(|n| n.back = true), &mut c, DT);
+        assert!(ui.idle_at_home());
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_achievement_snapshots() {
+        use crate::app::AchievementEvent;
+        let mut font = Font::new();
+        for lang in Lang::ALL {
+            let code = lang.code();
+            let mut cfg = Config::default();
+            let mut c = ctx(&mut cfg, &[], None);
+            let mut ui = Ui::new(lang);
+            ui.show_main();
+            ui.open_achievements();
+            let confirm = nav(|n| n.confirm = true);
+            for state in ["account", "username", "password", "pending", "failed", "progress", "unlock"] {
+                let mut canvas = Canvas::new();
+                match state {
+                    "username" => {
+                        ui.update(&confirm, &mut c, DT);
+                        ui.field = "Player".into();
+                    }
+                    "password" => {
+                        ui.update(&confirm, &mut c, DT);
+                        ui.osk = Some(Osk::new(Charset::Password));
+                        ui.field = "**********".into();
+                    }
+                    "pending" => {
+                        ui.update(&confirm, &mut c, DT);
+                        ui.take_achievement_login();
+                    }
+                    "failed" => ui.achievement_event(AchievementEvent::LoginFailed),
+                    "progress" => {
+                        ui.achievement_event(AchievementEvent::LoggedIn);
+                        ui.achievement_event(AchievementEvent::Loaded { title: "Test Game".into(), unlocked: 7, total: 32 });
+                        ui.toasts.clear();
+                    }
+                    "unlock" => {
+                        ui.hide();
+                        c.game = Some(GameView { rom_name: "Test Game", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_undo_load: false, can_load: false, can_save: true, host: false, away: false });
+                        canvas.clear(rgb(0x5C, 0x94, 0xFC));
+                        ui.achievement_event(AchievementEvent::Unlocked { title: "Across the Finish Line".into(), points: 10 });
+                    }
+                    _ => {}
+                }
+                ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::SteamDeck));
+                write_png(&format!("/tmp/ebobo-ra-{state}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
     }
 
     #[test]
@@ -4984,9 +5584,8 @@ mod tests {
         }
     }
 
-    /// Renders Main, Lobby (3 players) and Pause to /tmp/ebobo-ui-*.png, a solo game paused
-    /// while away to /tmp/ebobo-away-<lang>.png and the what's-new box to
-    /// /tmp/ebobo-whatsnew-<lang>.png for a visual check.
+    /// Renders menus to /tmp/ebobo-ui-<screen>-<lang>.png, a solo game paused while away
+    /// to /tmp/ebobo-away-<lang>.png and the what's-new box to /tmp/ebobo-whatsnew-<lang>.png.
     #[test]
     #[ignore]
     fn ui_render_snapshots() {
@@ -4998,21 +5597,27 @@ mod tests {
         let stats = NetStats::default();
         let shots: [(&str, Screen); 5] =
             [("main", Screen::Main), ("lobby", Screen::Lobby), ("pause", Screen::Pause), ("settings", Screen::Settings), ("advanced", Screen::Advanced)];
-        for (name, screen) in shots {
-            let mut ui = Ui::new(Lang::Ru);
-            ui.stack = vec![screen];
-            ui.toast("Геймпад DualSense → игрок 2");
-            let mut canvas = Canvas::new();
-            let game = (screen == Screen::Pause).then(|| GameView { rom_name: "Test Game (USA)", netplay: true, names: &names, stats: Some(&stats), notice: None, desync: false, stalled: false, save_slot: None, slot_thumb: None, can_load: true, can_save: true, host: true, away: false });
-            if game.is_some() {
-                canvas.clear(rgb(0x5C, 0x94, 0xFC));
+        for lang in Lang::ALL {
+            for (name, screen) in shots {
+                let mut ui = Ui::new(lang);
+                ui.stack = vec![screen];
+                ui.sel[Screen::Settings.slot()] = 8;
+                let mut canvas = Canvas::new();
+                let game = (screen == Screen::Pause).then(|| GameView {
+                    rom_name: "Test Game (USA)", stats: Some(&stats), host: true, ..net_game(&names, true)
+                });
+                if game.is_some() {
+                    canvas.clear(rgb(0x5C, 0x94, 0xFC));
+                }
+                let c = UiCtx { library: &[], scanning: false, lobby: Some(&lob), game, pads: &pads, config: &mut cfg, version: "0.1.0" };
+                ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::PlayStation));
+                write_png(&format!("/tmp/ebobo-ui-{name}-{}.png", lang.code()), &canvas.px, 256, 240);
+                if lang == Lang::Ru {
+                    write_png(&format!("/tmp/ebobo-ui-{name}.png"), &canvas.px, 256, 240);
+                }
             }
-            let c = UiCtx { library: &[], scanning: false, lobby: Some(&lob), game, pads: &pads, config: &mut cfg, version: "0.1.0" };
-            ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::PlayStation));
-            write_png(&format!("/tmp/ebobo-ui-{name}.png"), &canvas.px, 256, 240);
         }
-        // Solo pause menu with the selected slot's picture (sky, ground, a white square):
-        // on Save in both languages, and on the Slot row.
+        // Solo pause menu with the selected slot's picture (sky, ground, a white square).
         let mut thumb = Vec::with_capacity(slots::THUMB_W * slots::THUMB_H * 4);
         for y in 0..slots::THUMB_H {
             for x in 0..slots::THUMB_W {
@@ -5021,29 +5626,30 @@ mod tests {
             }
         }
         let saved = SystemTime::now() - Duration::from_secs(5 * 60);
-        for (path, lang, sel) in [
-            ("/tmp/ebobo-pause-thumb-ru.png", Lang::Ru, 2),
-            ("/tmp/ebobo-pause-thumb-en.png", Lang::En, 2),
-            ("/tmp/ebobo-pause-thumb-slot-ru.png", Lang::Ru, 1),
-            ("/tmp/ebobo-pause-thumb-slot-en.png", Lang::En, 1),
-        ] {
+        for (lang, state, sel) in Lang::ALL.into_iter().flat_map(|lang| [(lang, "thumb", 2), (lang, "thumb-slot", 1), (lang, "undo", 4)]) {
             let mut ui = Ui::new(lang);
             ui.show_pause();
             ui.sel[Screen::Pause.slot()] = sel;
             let mut canvas = Canvas::new();
             canvas.clear(rgb(0x5C, 0x94, 0xFC));
-            let game = GameView { rom_name: "Test Game (USA)", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((1, Some(saved))), slot_thumb: Some(&thumb), can_load: false, can_save: true, host: false, away: false };
+            let game = GameView { rom_name: "Test Game (USA)", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((1, Some(saved))), slot_thumb: Some(&thumb), can_undo_load: sel == 4, can_load: false, can_save: true, host: false, away: false };
             let c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(game), pads: &pads, config: &mut cfg, version: "0.1.0" };
             ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::PlayStation));
-            write_png(path, &canvas.px, 256, 240);
+            write_png(&format!("/tmp/ebobo-pause-{state}-{}.png", lang.code()), &canvas.px, 256, 240);
+            if sel == 4 {
+                ui.hide();
+                canvas.clear(rgb(0x5C, 0x94, 0xFC));
+                ui.draw(&mut canvas, &mut font, &c, &InputFrame { load_hold: 0.6, ..hint(PadKind::PlayStation) });
+                write_png(&format!("/tmp/ebobo-load-hold-{}.png", lang.code()), &canvas.px, 256, 240);
+            }
         }
         // A solo game whose window went behind; the what's-new box over the main menu.
-        for lang in [Lang::Ru, Lang::En] {
+        for lang in Lang::ALL {
             let code = lang.code();
             let mut ui = Ui::new(lang);
             let mut canvas = Canvas::new();
             canvas.clear(rgb(0x5C, 0x94, 0xFC));
-            let game = GameView { rom_name: "X", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((0, None)), slot_thumb: None, can_load: false, can_save: true, host: false, away: true };
+            let game = GameView { rom_name: "X", netplay: false, names: &[], stats: None, notice: None, desync: false, stalled: false, save_slot: Some((0, None)), slot_thumb: None, can_undo_load: false, can_load: false, can_save: true, host: false, away: true };
             let c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(game), pads: &pads, config: &mut cfg, version: "0.5.0" };
             ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::PlayStation));
             write_png(&format!("/tmp/ebobo-away-{code}.png"), &canvas.px, 256, 240);
@@ -5056,7 +5662,28 @@ mod tests {
         }
     }
 
-    /// Online saves, Russian and English (`/tmp/ebobo-netsave-<name>-<lang>.png`): the host's
+    #[test]
+    #[ignore]
+    fn room_pause_screens() {
+        for lang in Lang::ALL {
+            let code = lang.code();
+            let mut ui = Ui::new(lang);
+            ui.hide();
+            let mut font = Font::new();
+            for (name, count, input) in [
+                ("wait", None, hint(PadKind::SteamDeck)),
+                ("keys", None, InputFrame::default()),
+                ("count", Some(3), InputFrame::default()),
+            ] {
+                let mut canvas = Canvas::new();
+                canvas.clear(rgb(0x5C, 0x94, 0xFC));
+                ui.draw_away(&mut canvas, &mut font, &input, count, true);
+                write_png(&format!("/tmp/ebobo-room-{name}-{code}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
+    /// Online saves (`/tmp/ebobo-netsave-<name>-<lang>.png`): the host's
     /// lobby with the resume row (2 and 4 players, long names), the guest's read-only line,
     /// the netplay pause menu with Load enabled and disabled, and the load confirmation.
     #[test]
@@ -5080,7 +5707,8 @@ mod tests {
         };
         let names: Vec<String> = long.iter().map(|s| s.to_string()).collect();
         let stats = NetStats::default();
-        for (lang, code) in [(Lang::Ru, "ru"), (Lang::En, "en")] {
+        for lang in Lang::ALL {
+            let code = lang.code();
             let write = |ui: &mut Ui, font: &mut Font, c: &UiCtx, name: &str, game: bool| {
                 let mut canvas = Canvas::new();
                 if game {
@@ -5110,7 +5738,7 @@ mod tests {
             let mut ui = Ui::new(lang);
             ui.set_resume_options(options.clone(), Some(1));
             ui.show_lobby();
-            ui.toast("Геймпад DualSense → игрок 2");
+            ui.toast(&ui.seat_text("DualSense", 1));
             let families = [PadKind::PlayStation, PadKind::Nintendo, PadKind::Xbox, PadKind::SteamDeck];
             let local = families.map(|kind| PadInfo { name: String::new(), kind, slot: None });
             ui.lobby_pad_test(local.iter().enumerate().map(|(i, pad)| (i as u32, pad, i == 1)));
@@ -5242,6 +5870,54 @@ mod tests {
         assert_eq!(net_advice(&diag(true, NatKind::Cone)), S::AdviceAllGood);
     }
 
+    #[test]
+    fn ui_cloud_conflict_cancels_by_default_and_taps_select_the_displayed_copy() {
+        let mut cfg = Config::default();
+        let mut c = ctx(&mut cfg, &[], None);
+        let mut ui = Ui::new(Lang::Ru);
+        ui.cloud_reading();
+        ui.cloud_conflict("Test", [(true, 1, "abc123"), (false, 2, "def456")].into_iter());
+        assert_eq!(ui.update(&nav(|n| n.confirm = true), &mut c, DT), Some(UiAction::CloudChoice(None)));
+        assert_eq!(ui.stack.last(), Some(&Screen::Picker(Purpose::Solo)));
+        ui.cloud_reading();
+        ui.cloud_conflict("Test", (0..7).map(|i| (i == 0, i, "abcdef")));
+        ui.update(&nav(|n| n.up = true), &mut c, DT);
+        redraw(&mut ui, &c);
+        // Page two begins with row 5 (copy 4, since row zero is Cancel).
+        ui.update(&pointer(&[PointerEvent::Down(Some((60, 117)))]), &mut c, DT);
+        redraw(&mut ui, &c);
+        let release = pointer(&[PointerEvent::Up(Some((60, 117)))]);
+        assert_eq!(ui.update(&release, &mut c, DT), Some(UiAction::CloudChoice(Some(4))));
+    }
+
+    #[test]
+    #[ignore]
+    fn ui_render_cloud_snapshots() {
+        let mut font = Font::new();
+        for (lang, suffix) in [(Lang::Ru, ""), (Lang::En, "-en")] {
+            let mut cfg = Config::default();
+            let mut ui = Ui::new(lang);
+            ui.now = 1_800_000_000;
+            ui.open_cloud();
+            for scene in ["cloud-off", "cloud-on", "cloud-reading", "cloud-conflict"] {
+                match scene {
+                    "cloud-on" => cfg.cloud_dir = Some("/Users/Player/Library/CloudStorage/Dropbox/Saves".into()),
+                    "cloud-reading" => ui.cloud_reading(),
+                    "cloud-conflict" => ui.cloud_conflict("Racing Circuit (Europe)", [
+                        (true, 1_799_997_600, "1bbad2"),
+                        (false, 1_799_995_000, "fce999"),
+                        (false, 1_799_991_000, "0431ab"),
+                    ].into_iter()),
+                    _ => {}
+                }
+                let mut canvas = Canvas::new();
+                let c = UiCtx { library: &[], scanning: false, lobby: None, game: None, pads: &[], config: &mut cfg, version: "0.1.0" };
+                ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::SteamDeck));
+                write_png(&format!("/tmp/ebobo-ui-{scene}{suffix}.png"), &canvas.px, 256, 240);
+            }
+        }
+    }
+
     /// Renders the network check (running, symmetric NAT, server down) in Russian and English
     /// (`/tmp/ebobo-ui-<name>[-en].png`) and the in-game "waiting for a peer" overlay.
     #[test]
@@ -5275,11 +5951,11 @@ mod tests {
         stats.peers.push(ebobo_net::PeerStats { peer: Some(PeerId(1)), slot: 1, ping_ms: 34, ..Default::default() });
         let mut ui = Ui::new(Lang::Ru);
         ui.hide();
-        ui.toast("Связь прерывалась (сон)");
+        ui.toast(ui.t(S::SleepGap));
         let mut canvas = Canvas::new();
         canvas.clear(rgb(0x5C, 0x94, 0xFC));
-        let notice = Some("Ждём Саша... 7 с".to_string());
-        let game = GameView { rom_name: "Test Game (USA)", netplay: true, names: &names, stats: Some(&stats), notice, desync: false, stalled: true, save_slot: None, slot_thumb: None, can_load: false, can_save: true, host: false, away: false };
+        let notice = Some(ui.t(S::PeerInterrupted).replace("{name}", &names[1]).replace("{secs}", "7"));
+        let game = GameView { rom_name: "Test Game (USA)", netplay: true, names: &names, stats: Some(&stats), notice, desync: false, stalled: true, save_slot: None, slot_thumb: None, can_undo_load: false, can_load: false, can_save: true, host: false, away: false };
         let c = UiCtx { library: &[], scanning: false, lobby: None, game: Some(game), pads: &pads, config: &mut cfg, version: "0.1.0" };
         ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::PlayStation));
         write_png("/tmp/ebobo-ui-game-wait.png", &canvas.px, 256, 240);
@@ -5415,7 +6091,7 @@ mod tests {
                     ui.update(&x, &mut c, DT);
                 }
             }
-            ui.toast("Геймпад подключён");
+            ui.toast(&format!("{} {}", ui.t(S::PadConnected), ui.t(S::PadPlugged)));
             let mut canvas = Canvas::new();
             ui.draw(&mut canvas, &mut font, &c, &hint(PadKind::SteamDeck));
             let k = 4;

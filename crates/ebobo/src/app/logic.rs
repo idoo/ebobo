@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use ebobo_console::Region;
+use ebobo_console::{Region, System};
 use ebobo_console::nes::pad;
 use ebobo_net::{NetError, INPUT_TURBO_A, INPUT_TURBO_B};
 
@@ -82,10 +82,9 @@ pub fn next_deadline(prev: Instant, now: Instant, period: Duration) -> Instant {
     }
 }
 
-/// `<stem>-<crc32 hex>.sav`; path separators in the stem are replaced.
-pub fn save_file_name(stem: &str, crc32: u32) -> String {
-    let stem: String = stem.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c }).collect();
-    format!("{stem}-{crc32:08x}.sav")
+/// Battery RAM follows the cartridge, not the ROM's current file name.
+pub fn save_file_name(system: System, crc32: u32) -> String {
+    format!("{}.sav", super::slots::key(system, crc32))
 }
 
 /// File name for a ROM a netplay host sent us. The name comes from another machine, so none
@@ -121,7 +120,9 @@ pub fn merge_changes(saved: &mut Config, before: &Config, after: &Config) {
             }
         )*};
     }
+    take!(auto_update, online_art, enhance, ambient);
     take!(nickname, server, rom_dirs, fullscreen, scale, screen, effect, input_delay, force_relay, direct_port, last_join_addr, lang, volume, ff_toggle, run_ahead, sprite_limit, online_saves);
+    take!(cloud_dir);
 }
 
 /// Timestamp accepted local inputs, not retries at the prediction window. Queue by
@@ -310,8 +311,8 @@ mod tests {
 
     #[test]
     fn app_save_naming() {
-        assert_eq!(save_file_name("Zelda (U)", 0x0123abcd), "Zelda (U)-0123abcd.sav");
-        assert_eq!(save_file_name("a/b:c", 0xFFFF_FFFF), "a_b_c-ffffffff.sav");
+        assert_eq!(save_file_name(System::Nes, 0x0123abcd), "nes.0123abcd.sav");
+        assert_eq!(save_file_name(System::MegaDrive, 0x0123abcd), "md.0123abcd.sav");
     }
 
     #[test]
@@ -361,10 +362,18 @@ mod tests {
         let mut after = before.clone();
         after.volume = 0.3; // user edit in settings
         after.run_ahead = true;
+        after.auto_update = !before.auto_update;
+        after.online_art = !before.online_art;
+        after.enhance = crate::enhance::Mode::Depth;
+        after.ambient = !before.ambient;
         let mut saved = saved0.clone();
         merge_changes(&mut saved, &before, &after);
         assert_eq!(saved.volume, 0.3);
         assert!(saved.run_ahead);
+        assert_eq!(saved.auto_update, after.auto_update);
+        assert_eq!(saved.online_art, after.online_art);
+        assert_eq!(saved.enhance, after.enhance);
+        assert_eq!(saved.ambient, after.ambient);
         assert!(!saved.force_relay);
         assert_eq!(saved.server, saved0.server);
     }

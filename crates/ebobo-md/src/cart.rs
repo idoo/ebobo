@@ -161,8 +161,8 @@ fn decode_smd(bytes: &[u8]) -> Result<Vec<u8>, RomError> {
 }
 
 /// The ROM as the 68000 sees it: `bytes` themselves for a plain image, the decoded blocks for
-/// a copier one. At least [`HEADER_LEN`] long.
-fn plain_image(bytes: &[u8]) -> Result<Cow<'_, [u8]>, RomError> {
+/// a copier one. Rejects incomplete or unrecognised cartridge headers.
+pub fn plain_image(bytes: &[u8]) -> Result<Cow<'_, [u8]>, RomError> {
     if bytes.len() < HEADER_LEN {
         return Err(RomError::Truncated);
     }
@@ -469,6 +469,21 @@ impl Cart {
             ram_reg: 0,
             banks: [0, 1, 2, 3, 4, 5, 6, 7],
         }
+    }
+
+    /// Read the cartridge RAM independently of ROM banking. Parallel SRAM keeps
+    /// its 68000 byte lanes; serial EEPROM is exposed as linear storage.
+    #[cfg(feature = "system")]
+    pub(crate) fn peek_ram(&self, state: &CartState, offset: u16) -> Option<u8> {
+        let Some(map) = self.ram else { return state.ram.get(offset as usize).copied() };
+        let addr = (map.start & !1) + u32::from(offset);
+        if addr > (map.end | 1) {
+            return None;
+        }
+        if addr < map.start || addr > map.end {
+            return Some(0xFF);
+        }
+        Some(map.index(addr).map_or(0xFF, |i| state.ram[i]))
     }
 
     /// The RAM mapping when `addr` is inside it and the RAM is switched in.

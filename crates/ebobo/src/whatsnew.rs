@@ -2,12 +2,10 @@
 
 use std::path::Path;
 
-/// What changed in the version this build is, one short line per change: (Russian, English).
-pub const NOTES: &[(&str, &str)] = &[
-    ("Проверь геймпад в комнате перед стартом", "Check your controller in the room before starting"),
-    ("Моды IPS и BPS рядом с игрой", "Play IPS and BPS mods alongside the original"),
-    ("Клипы и общая перемотка в меню паузы", "Save clips and rewind together from the pause menu"),
-];
+use crate::i18n::S;
+
+/// What changed in this build, one short item per change.
+pub(crate) const NOTES: &[S] = &[S::NoteCheckPad, S::NoteMods, S::NoteClips];
 
 /// Files only an install that already ran writes: their presence without `seen-version`
 /// means ebobo was updated from a version before this box existed.

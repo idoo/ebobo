@@ -2,12 +2,17 @@
 //! game). Owner: app slice.
 
 mod cli;
+mod cloud;
 pub(crate) mod invite;
 mod logic;
 mod moment;
 mod netsave;
 pub(crate) mod party;
 mod png;
+pub(crate) mod progress;
+mod ra_native;
+pub(crate) use ra_native::Event as AchievementEvent;
+pub(crate) mod remap;
 mod replay;
 mod rewind;
 pub(crate) mod slots;
@@ -34,7 +39,7 @@ use crate::audio::Audio;
 use crate::canvas::{self, Canvas, Font};
 use crate::config::{self, Config};
 use crate::enhance::{Enhancer, Mode};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, S};
 use crate::input::{Input, InputFrame, PadEvent, PadInfo, PointerEvent};
 use crate::library::{self, Library, RomEntry};
 use crate::ui::{GameView, OpenFailure, Text, Ui, UiAction, UiCtx, WatchState};
@@ -63,17 +68,17 @@ const KEYS_HINT_SECS: f32 = 8.0;
 
 /// Audio filters and output buffers are outside snapshots. Keep speculative
 /// execution on its own machine, built lazily from the bytes already loaded.
-enum RunAhead {
-    Cold(Vec<u8>),
-    Ready(Console),
+struct RunAhead {
+    // A slot saved under another region tag may need to rebuild both machines.
+    rom: Vec<u8>,
+    preview: Option<Console>,
 }
 
 impl RunAhead {
     fn predict(&mut self, live: &Console, pads: [u16; 4], sprite_limit: bool) {
-        if let Self::Cold(rom) = self {
-            *self = Self::Ready(Console::new(rom, Some(live.region())).expect("already loaded solo ROM"));
-        }
-        let Self::Ready(preview) = self else { unreachable!() };
+        let preview = self.preview.get_or_insert_with(|| {
+            Console::new(&self.rom, Some(live.region())).expect("already loaded solo ROM")
+        });
         preview.restore(&live.snapshot());
         if let Some(nes) = preview.as_nes_mut() {
             nes.set_sprite_limit(sprite_limit);
@@ -102,6 +107,8 @@ struct Solo {
     /// Each slot's picture (`slots::THUMB_W` x `slots::THUMB_H` RGBA); `None` = empty slot or
     /// a save made before pictures existed.
     slot_thumbs: [Option<Vec<u8>>; slots::SLOTS as usize],
+    /// The live machine before the last successful manual load, independent of the slot.
+    before_load: Option<(ebobo_console::Region, Snapshot)>,
     /// Rewind history: a snapshot and the pads of the frame run right after it.
     rewind: rewind::Ring<(Snapshot, [u16; 4])>,
     /// Frames run since the last snapshot was pushed (one every `rewind::EVERY`).
@@ -115,14 +122,51 @@ struct Solo {
 
 impl Solo {
     fn picture(&self) -> &Console {
-        match &self.run_ahead {
-            RunAhead::Ready(preview) if self.show_prediction => preview,
+        match &self.run_ahead.preview {
+            Some(preview) if self.show_prediction => preview,
             _ => &self.console,
         }
     }
 
     fn slot_path(&self, slot: u8) -> PathBuf {
-        slots::path(&config::data_dir().join("states"), &self.name, self.console.crc32(), slot)
+        slots::path(&config::data_dir().join("states"), self.console.system(), self.console.crc32(), slot)
+    }
+
+    fn load_slot(&mut self, path: &std::path::Path) -> Result<(), slots::LoadError> {
+        let before = (self.console.region(), self.console.snapshot());
+        slots::load(&mut self.console, path, &self.run_ahead.rom)?;
+        self.before_load = Some(before);
+        self.new_timeline();
+        Ok(())
+    }
+
+    fn undo_load(&mut self) -> bool {
+        let Some((region, snapshot)) = self.before_load.take() else { return false };
+        // Loading a slot from before a ROM rename can change the console's timing.
+        if self.console.region() != region {
+            let mut original = Console::new(&self.run_ahead.rom, Some(region)).expect("already loaded solo ROM");
+            original.set_multitap(self.console.multitap());
+            self.console = original;
+        }
+        self.console.restore(&snapshot);
+        self.new_timeline();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.console.reset();
+        self.before_load = None;
+        self.new_timeline();
+    }
+
+    fn new_timeline(&mut self) {
+        if self.run_ahead.preview.as_ref().is_some_and(|p| p.region() != self.console.region()) {
+            self.run_ahead.preview = None;
+        }
+        self.show_prediction = false;
+        self.rewind.clear();
+        self.since_snapshot = 0;
+        self.console.clear_audio();
     }
 }
 
@@ -144,6 +188,8 @@ struct Net {
     /// Interrupted peers and when they will be dropped.
     interrupted: Vec<(PeerId, Instant)>,
     gone: Vec<PeerId>,
+    /// Latched on the last remote departure, not on transient stalls.
+    waiting: bool,
     desync: bool,
     /// "Reset / Save / Load for everyone" asked: the bit goes into the next local input word.
     reset_pending: bool,
@@ -211,6 +257,8 @@ struct App {
     /// Solo games start from power-on and keep no moment (`--fresh`, or a timed run of a
     /// game named on the command line).
     fresh: bool,
+    cloud_launch: Option<Box<cloud::Launch>>,
+    cloud_session: Option<cloud::Session>,
     audio: Option<Audio>,
     audio_paused: bool,
     replay: replay::Replay,
@@ -221,6 +269,7 @@ struct App {
     pads: Vec<PadInfo>,
     font: Font,
     ui: Ui,
+    achievements: Option<ra_native::Client>,
     canvas: Canvas,
     /// In-memory config (with command-line overrides).
     config: Config,
@@ -231,8 +280,10 @@ struct App {
     state: State,
     lobby_status: Option<LobbyStatus>,
     viewer: Option<Viewer>,
-    /// The invite overrides the configured server only for the life of this room.
+    /// Actual endpoint for this code, including an invite's one-room override.
     room_server: Option<String>,
+    /// Replaying the launch arguments would join another session without asking.
+    launched_as_guest: bool,
     /// Interleaved stereo drained from the console this tick.
     samples: Vec<f32>,
     /// Reusable buffer for [`Console::drain_audio`].
@@ -434,16 +485,11 @@ impl App {
             }
             Err(err) => {
                 eprintln!("ebobo: no audio: {err}");
-                ui.toast(match lang {
-                    Lang::Ru => "Звук недоступен",
-                    Lang::En => "No sound device",
-                });
+                ui.toast(ui.t(S::NoSound));
                 None
             }
         };
-        let mut dirs = library::default_dirs();
-        dirs.extend(config.rom_dirs.iter().cloned());
-        let library = Library::new(dirs);
+        let library = Library::new(config.rom_dirs.clone());
         let pads = input.pads();
         let mut updater = update::Updater::new();
         if config.auto_update {
@@ -455,6 +501,8 @@ impl App {
             input,
             video,
             fresh: !logic::keeps_moment(cli.fresh, matches!(cli.start, Start::Solo(_)), cli.exit_after.is_some()),
+            cloud_launch: None,
+            cloud_session: None,
             audio,
             audio_paused: false,
             replay: replay::Replay::default(),
@@ -464,6 +512,7 @@ impl App {
             pads,
             font: Font::new(),
             ui,
+            achievements: None,
             canvas: Canvas::new(),
             config_before: config.clone(),
             config,
@@ -472,6 +521,7 @@ impl App {
             lobby_status: None,
             viewer: None,
             room_server: None,
+            launched_as_guest: matches!(cli.start, Start::Join(_) | Start::Connect(_)),
             samples: Vec::with_capacity(4096),
             scratch: Vec::with_capacity(2048),
             frame: Vec::new(),
@@ -568,6 +618,9 @@ impl App {
     fn tick(&mut self, dt: Duration) {
         let video = &self.video;
         let sampled = Instant::now();
+        self.input.set_solo_shortcuts(matches!(self.state, State::Solo(_))
+            && !self.away && !self.ui.is_visible() && !self.replay.is_playing());
+        self.input.set_waiting(matches!(&self.state, State::Net(n) if n.waiting));
         let frame = self.input.poll(&mut self.pump, dt, |pos| video.to_canvas(pos));
         // Finished box art: every tick draws the whole frame, so a new picture shows by itself.
         self.ui.art_mut().set_online(self.config.online_art);
@@ -599,6 +652,9 @@ impl App {
             self.ui.toast_secs(self.ui.text(Text::DeckKeysFix), KEYS_HINT_SECS);
         }
         self.poll_net_check();
+        if self.cloud_launch.is_some() {
+            self.poll_cloud();
+        }
         self.poll_update();
         self.input.set_text_input(self.ui.wants_text_input());
         self.input.set_seating(self.in_game() && !self.ui.is_visible());
@@ -632,13 +688,13 @@ impl App {
         let mac_url = invite::mac::take();
         #[cfg(target_os = "macos")]
         let url = mac_url.as_deref().or(url);
-        if let Some(url) = url {
+        if let Some(url) = url.filter(|_| !self.ui.transferring()) {
             if let Some(invite) = invite::parse(url) {
                 self.join_room(invite, false);
             } else {
                 self.ui.toast(self.ui.text(Text::BadInvite));
             }
-        } else if let Some(path) = &frame.dropped_file {
+        } else if let Some(path) = frame.dropped_file.as_ref().filter(|_| !self.ui.transferring()) {
             if matches!(self.state, State::Menu | State::Solo(_)) {
                 match self.library.add_file(path) {
                     Ok(entry) => {
@@ -662,7 +718,17 @@ impl App {
             self.replay.stop();
         }
         let mut menu_opened = previewing;
-        let tapped = !self.ui.is_visible() && frame.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_)));
+        let mut continued = false;
+        if !previewing && !self.ui.is_visible() && !frame.menu {
+            if let State::Net(n) = &mut self.state {
+                if n.waiting && self.ui.continue_alone(&frame) {
+                    n.waiting = false;
+                    n.last_advance = sampled;
+                    continued = true;
+                }
+            }
+        }
+        let tapped = !continued && !self.ui.is_visible() && frame.pointer.iter().any(|e| matches!(e, PointerEvent::Up(_)));
         if !previewing && self.in_game() && (frame.menu || tapped) {
             if !self.ui.is_visible() {
                 self.ui.show_pause();
@@ -687,7 +753,10 @@ impl App {
             self.perform(UiAction::CopyInvite);
         }
 
+        let in_lobby = matches!(self.state, State::Lobby(_));
         self.poll_lobby();
+        // A button intended for the lobby must not activate a newly offered rejoin.
+        menu_opened |= in_lobby && matches!(self.state, State::Menu);
         self.ui.lobby_pad_test(self.input.pad_test());
 
         if self.ui.is_visible() && !menu_opened {
@@ -710,6 +779,16 @@ impl App {
 
         self.samples.clear();
         self.advance(&frame, sampled);
+        if let Some(client) = &mut self.achievements {
+            while let Some(event) = client.next_event() {
+                let failed = matches!(event, AchievementEvent::LoginFailed);
+                self.ui.achievement_event(event);
+                if failed {
+                    self.achievements = None;
+                    break;
+                }
+            }
+        }
         self.update_battery(false);
         if matches!(&self.state, State::Solo(s) if !s.rewinding && s.moment_at.elapsed() >= MOMENT_EVERY) {
             self.save_moment();
@@ -723,7 +802,7 @@ impl App {
         }
         let capture = !self.replay.is_playing() && match &self.state {
             State::Solo(s) => !self.ui.is_visible() && !self.away && !s.rewinding,
-            State::Net(_) => true,
+            State::Net(n) => !n.paused(),
             _ => false,
         };
         if let Some((w, h)) = self.frame_size.filter(|_| capture) {
@@ -735,7 +814,7 @@ impl App {
             self.mouse_at = Some(Instant::now());
         }
         // Hidden during play (menus over a game keep it, they take clicks).
-        let playing = self.in_game() && !self.ui.is_visible();
+        let playing = self.in_game() && !self.ui.is_visible() && !matches!(&self.state, State::Net(n) if n.waiting);
         self.video.set_cursor_visible(!playing && self.mouse_at.is_some_and(|t| t.elapsed() < CURSOR_IDLE));
         let pictures = ArtPictures(self.ui.art());
         let game = if let Some((rgba, w, h)) = self.replay.preview() {
@@ -767,7 +846,8 @@ impl App {
         if self.updater.take_changed() {
             self.ui.set_update(self.updater.updating_to().map(|v| format!("v{v}")));
         }
-        if self.updater.is_ready() && matches!(self.state, State::Menu) && self.ui.idle_at_home() {
+        // CLI guests install on quit instead: relaunch would replay the invite.
+        if self.updater.is_ready() && !self.launched_as_guest && matches!(self.state, State::Menu) && self.ui.idle_at_home() {
             let args: Vec<String> = std::env::args().skip(1).collect();
             self.updater.apply(&args, true);
             self.ui.set_update(None);
@@ -877,10 +957,9 @@ impl App {
             return;
         }
         if status.stage == Stage::Failed {
-            let err = status.error.clone().unwrap_or(NetError::Disconnected);
-            self.end_game();
-            self.ui.show_main();
-            self.net_error(&err);
+            let mut status = status;
+            let err = status.error.take().unwrap_or(NetError::Disconnected);
+            self.room_failed(status, err);
             return;
         }
         if !status.is_host && status.rom_name.is_none() && lobby.spectators.watching() {
@@ -913,6 +992,18 @@ impl App {
         self.lobby_status = Some(status);
     }
 
+    fn room_failed(&mut self, status: LobbyStatus, err: NetError) {
+        let watching = matches!(&self.state, State::Lobby(lobby) if lobby.spectators.watching());
+        let server = self.room_server.take();
+        self.end_game();
+        self.ui.show_main();
+        if let Some(room) = dropped_invite(status.is_host, status.code, server, &err) {
+            self.ui.offer_rejoin(room, watching);
+        } else {
+            self.net_error(&err);
+        }
+    }
+
     fn net_notice(&self) -> Option<String> {
         let State::Net(n) = &self.state else { return None };
         let (peer, until) = n.interrupted.first()?;
@@ -923,6 +1014,21 @@ impl App {
     fn perform(&mut self, action: UiAction) {
         match action {
             UiAction::PlaySolo(entry) => self.start_solo(entry),
+            UiAction::CloudFolder(folder) => self.set_cloud_folder(folder),
+            UiAction::CloudChoice(choice) => self.choose_progress(choice),
+            UiAction::AchievementLogin => {
+                let (username, password) = self.ui.take_achievement_login();
+                if let Some(mut client) = ra_native::Client::new() {
+                    client.login(username, &password);
+                    self.achievements = Some(client);
+                } else {
+                    self.ui.achievement_event(AchievementEvent::LoginFailed);
+                }
+            }
+            UiAction::AchievementLogout => {
+                self.achievements = None;
+                self.ui.achievement_logout();
+            }
             UiAction::HostRoom(entry) => self.host(entry, false),
             UiAction::HostDirect(entry) => self.host(entry, true),
             UiAction::ChangeGame(entry) => self.change_game(entry),
@@ -965,6 +1071,7 @@ impl App {
                 if solo {
                     self.ui.show_library();
                 } else {
+                    self.ui.forget_room();
                     self.ui.show_main();
                 }
             }
@@ -995,7 +1102,10 @@ impl App {
             UiAction::Reset => {
                 match &mut self.state {
                     State::Solo(s) => {
-                        s.console.reset();
+                        s.reset();
+                        if let Some(client) = &mut self.achievements {
+                            client.reset();
+                        }
                         if let Some(audio) = &mut self.audio {
                             audio.clear();
                         }
@@ -1072,39 +1182,45 @@ impl App {
                 }
                 State::Menu | State::Lobby(_) => {}
             },
-            UiAction::LoadState => match &mut self.state {
-                State::Net(n) => {
+            UiAction::LoadState | UiAction::UndoLoad => match &mut self.state {
+                State::Net(n) if action == UiAction::LoadState => {
                     if let Err(text) = n.press(ScriptKey::Load) {
                         self.ui.toast(self.ui.text(text));
                     }
                     self.ui.hide();
                 }
                 State::Solo(s) => {
-                    let path = s.slot_path(s.slot);
-                    let text = match slots::load(&mut s.console, &path) {
-                        Ok(()) => {
-                            s.rewind.clear();
-                            s.since_snapshot = 0;
-                            s.console.clear_audio();
-                            if let Some(audio) = &mut self.audio {
-                                audio.clear();
-                            }
-                            self.ui.hide();
-                            Text::StateLoaded
+                    let text = if action == UiAction::UndoLoad {
+                        if !s.undo_load() {
+                            return;
                         }
-                        Err(err) => {
+                        Text::LoadUndone
+                    } else {
+                        let path = s.slot_path(s.slot);
+                        if let Err(err) = s.load_slot(&path) {
                             if let slots::LoadError::Io(e) = &err {
                                 eprintln!("ebobo: load state {}: {e}", path.display());
                             }
-                            err.text()
+                            self.ui.toast(self.ui.text(err.text()));
+                            return;
                         }
+                        Text::StateLoaded
                     };
+                    if let Some(client) = &mut self.achievements {
+                        client.reset();
+                    }
+                    self.apply_sprite_limit();
+                    if let Some(audio) = &mut self.audio {
+                        audio.clear();
+                    }
+                    self.ui.hide();
                     self.ui.toast(self.ui.text(text));
                 }
-                State::Menu | State::Lobby(_) => {}
+                _ => {}
             },
             UiAction::ConfigChanged => self.apply_config(),
             UiAction::Rescan => self.library.rescan(),
+            UiAction::TransferProgress(request) => self.ui.start_transfer(request, config::data_dir()),
             UiAction::DeleteRom(path) => match std::fs::remove_file(&path) {
                 Ok(()) => {
                     // Off the list at once; the rescan then finds another copy of the game, if
@@ -1132,6 +1248,9 @@ impl App {
     }
 
     fn apply_config(&mut self) {
+        if self.config.rom_dirs != self.config_before.rom_dirs {
+            self.library.set_dirs(&self.config.rom_dirs);
+        }
         if self.config.fullscreen != self.video.is_fullscreen() {
             self.video.set_fullscreen(self.config.fullscreen);
         }
@@ -1143,9 +1262,6 @@ impl App {
         self.video.set_ambient(self.config.ambient);
         if let Some(audio) = &mut self.audio {
             audio.set_volume(self.config.volume);
-        }
-        if self.config.lang != self.config_before.lang {
-            self.ui.set_lang(Lang::resolve(self.config.lang.as_deref()));
         }
         self.apply_sprite_limit();
         self.persist();
@@ -1183,13 +1299,23 @@ impl App {
         };
         let multitap = ebobo_console::identify(&rom).map(|id| id.multitap).unwrap_or(false);
         console.set_multitap(multitap);
-        if let Some(nes) = console.as_nes_mut() {
-            nes.set_sprite_limit(self.config.sprite_limit.applies(multitap));
+        if let Err(err) = slots::migrate_for_play(&config::data_dir(), console.system(), console.crc32(), !self.fresh) {
+            eprintln!("ebobo: cannot carry over solo progress: {err}");
+            return self.fail(self.ui.text(Text::StateSaveFailed));
         }
+        if !self.fresh && self.config.cloud_dir.is_some() {
+            self.begin_cloud(entry, rom, console);
+            return;
+        }
+        self.enter_solo(entry, rom, console);
+    }
+
+    fn enter_solo(&mut self, entry: RomEntry, rom: Vec<u8>, mut console: Console) {
+        let multitap = console.multitap();
         let mut save_path = None;
         let mut saved_ram = Vec::new();
         if console.battery_ram().is_some() {
-            let path = config::saves_dir().join(logic::save_file_name(&entry.name, console.crc32()));
+            let path = config::saves_dir().join(logic::save_file_name(console.system(), console.crc32()));
             if let Ok(bytes) = std::fs::read(&path) {
                 console.load_battery_ram(&bytes);
             }
@@ -1197,19 +1323,22 @@ impl App {
             save_path = Some(path);
         }
         // Continue where the game was left, over the battery RAM just loaded.
-        let moment = (!self.fresh).then(|| moment::path(&moment::dir(), &entry.name, console.crc32()));
+        let moment = (!self.fresh).then(|| moment::path(&moment::dir(), console.system(), console.crc32()));
         let mut continued = false;
         if let Some(path) = &moment {
-            match slots::load(&mut console, path) {
+            match slots::load(&mut console, path, &rom) {
                 Ok(()) => continued = true,
                 Err(slots::LoadError::Empty) => {}
                 Err(err) => eprintln!("ebobo: moment {} not loaded: {err:?}", path.display()),
             }
         }
+        if let Some(nes) = console.as_nes_mut() {
+            nes.set_sprite_limit(self.config.sprite_limit.applies(multitap));
+        }
         let snapshot_bytes = console.encode_state(&console.snapshot()).len();
         let mut solo = Solo {
             console,
-            run_ahead: RunAhead::Cold(rom),
+            run_ahead: RunAhead { rom, preview: None },
             show_prediction: false,
             name: entry.name,
             save_path,
@@ -1220,6 +1349,7 @@ impl App {
             slot: 0,
             slot_times: [None; slots::SLOTS as usize],
             slot_thumbs: Default::default(),
+            before_load: None,
             rewind: rewind::Ring::new(rewind::BUDGET_BYTES, snapshot_bytes),
             since_snapshot: 0,
             rewinding: false,
@@ -1232,6 +1362,10 @@ impl App {
             solo.slot_thumbs[slot as usize] = slots::load_thumb(&slots::thumb_path(&path));
         }
         self.game_started(solo.console.system(), solo.console.crc32());
+        if let Some(client) = &mut self.achievements {
+            client.load(solo.console.system(), &solo.run_ahead.rom);
+            self.ui.achievement_game_started();
+        }
         self.input.reset_seats();
         self.input.set_keyboard_sits(false);
         self.pads = self.input.pads();
@@ -1339,7 +1473,10 @@ impl App {
     fn start_lobby_on(&mut self, mode: LobbyMode, server: Option<String>, region: Option<ebobo_console::Region>, watch: bool) {
         self.last_resync = None;
         self.end_game();
-        self.room_server = server;
+        self.room_server = match mode {
+            LobbyMode::HostRoom { .. } | LobbyMode::JoinRoom { .. } => Some(server.unwrap_or_else(|| self.config.server.clone())),
+            _ => None,
+        };
         self.host_resume = Vec::new();
         self.ui.set_resume_options(Vec::new(), None);
         let lib = self.library.clone();
@@ -1409,7 +1546,9 @@ impl App {
                         ResumeKind::Last => Text::ResumedLast,
                         ResumeKind::Save => Text::ResumedSave,
                     };
-                    self.ui.toast_secs(self.ui.text(text), MENU_HINT_SECS);
+                    if !start.countdown {
+                        self.ui.toast_secs(self.ui.text(text), MENU_HINT_SECS);
+                    }
                     Some(console.snapshot())
                 }
                 Err(err) => {
@@ -1421,7 +1560,7 @@ impl App {
                 }
             },
         };
-        let session = match NetSession::new(start.link, &start.slots, start.input_delay, start.delay_auto, fps, shared_save, start.saves) {
+        let mut session = match NetSession::new(start.link, &start.slots, start.input_delay, start.delay_auto, fps, shared_save, start.saves) {
             Ok(session) => session,
             Err(err) => {
                 self.ui.show_main();
@@ -1429,6 +1568,11 @@ impl App {
             }
         };
         self.game_started(console.system(), console.crc32());
+        if start.countdown {
+            session.start_countdown();
+            println!("ebobo: countdown started");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
         // A game that goes on after the room keeps who sits where at this device.
         if !played_before {
             self.input.reset_seats();
@@ -1451,6 +1595,7 @@ impl App {
             rom_name: start.rom_name,
             interrupted: Vec::new(),
             gone: Vec::new(),
+            waiting: false,
             desync: false,
             reset_pending: false,
             save_pending: false,
@@ -1464,7 +1609,7 @@ impl App {
         }));
         self.ui.hide();
         // Players of a game that goes on were told how to open the menu when it began.
-        self.menu_hint = !played_before;
+        self.menu_hint = !played_before && !start.countdown;
         self.video.power_on();
     }
 
@@ -1474,7 +1619,13 @@ impl App {
         self.replay.reset();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         self.ui.shelf_mut().played(Key { system, crc32 }, now);
-        self.input.set_system(system);
+        let file = remap::path(&config::config_dir(), Key { system, crc32 });
+        let profile = remap::Profile::load(&file, system).unwrap_or_else(|e| {
+            eprintln!("ebobo: cannot load gamepad layout: {e}");
+            self.ui.toast(self.ui.t(crate::i18n::S::RemapReadError));
+            remap::Profile::default()
+        });
+        self.input.set_system(system, &profile);
     }
 
     /// Keeps a ROM the host sent in this player's own library, so the game is there next time
@@ -1498,8 +1649,12 @@ impl App {
     /// the room left) and goes to the no-game state.
     fn end_game(&mut self) {
         self.replay.stop();
-        self.save_moment();
-        self.update_battery(true);
+        let moment_saved = self.save_moment();
+        let battery_saved = self.update_battery(true);
+        self.cloud_launch = None;
+        if let Some(session) = self.cloud_session.take() {
+            self.finish_cloud(session, moment_saved && battery_saved);
+        }
         match std::mem::replace(&mut self.state, State::Menu) {
             State::Lobby(lobby) => lobby.leave(),
             State::Net(net) => {
@@ -1508,7 +1663,13 @@ impl App {
                 session.leave();
                 lobby.leave();
             }
-            State::Solo(_) | State::Menu => {}
+            State::Solo(_) => {
+                if let Some(client) = &mut self.achievements {
+                    client.unload();
+                    self.ui.achievement_game_ended();
+                }
+            }
+            State::Menu => {}
         }
         self.lobby_status = None;
         self.viewer = None;
@@ -1530,6 +1691,7 @@ impl App {
             return;
         }
         let State::Net(net) = std::mem::replace(&mut self.state, State::Menu) else { return };
+        let countdown = auto && checkpoint.is_none() && last_remote_left(net.me, &net.slots, &net.gone);
         let Net { console, session, lobby, me, mut gone, interrupted, saves, company_id, .. } = *net;
         let host = session.host_id();
         let mut link = session.into_link();
@@ -1559,7 +1721,10 @@ impl App {
         });
         self.auto_continue = auto && resume.is_some();
         self.played_before = true;
-        lobby.regroup(link, gone, resume);
+        match resume {
+            Some(state) if countdown => lobby.regroup_after_disconnect(link, gone, state),
+            resume => lobby.regroup(link, gone, resume),
+        }
         self.lobby_status = Some(lobby.status());
         self.state = State::Lobby(lobby);
         self.ui.show_lobby();
@@ -1580,40 +1745,55 @@ impl App {
 
     /// Writes the solo game's moment, the state it continues from next time; nothing when
     /// no solo game runs or this run keeps no moment.
-    fn save_moment(&mut self) {
-        let State::Solo(s) = &mut self.state else { return };
+    fn save_moment(&mut self) -> bool {
+        let State::Solo(s) = &mut self.state else { return true };
         s.moment_at = Instant::now();
-        let Some(path) = &s.moment else { return };
+        let Some(path) = &s.moment else { return true };
         if let Err(err) = slots::save(&s.console, path) {
             eprintln!("ebobo: moment {} not written: {err}", path.display());
+            return false;
         }
+        true
     }
 
-    fn update_battery(&mut self, force: bool) {
-        let State::Solo(s) = &mut self.state else { return };
-        let Some(path) = &s.save_path else { return };
+    fn update_battery(&mut self, force: bool) -> bool {
+        let State::Solo(s) = &mut self.state else { return true };
+        let Some(path) = &s.save_path else { return true };
         if !force && s.battery_at.elapsed() < BATTERY_EVERY {
-            return;
+            return true;
         }
         s.battery_at = Instant::now();
-        let Some(ram) = s.console.battery_ram() else { return };
+        let Some(ram) = s.console.battery_ram() else { return true };
         if ram == s.saved_ram.as_slice() {
-            return;
+            return true;
         }
-        let result = slots::write(path, ram);
-        match result {
-            Ok(()) => {
-                s.saved_ram.clear();
-                s.saved_ram.extend_from_slice(ram);
-            }
-            Err(err) => eprintln!("ebobo: cannot write {}: {err}", path.display()),
+        if let Err(err) = slots::write(path, ram) {
+            eprintln!("ebobo: cannot write {}: {err}", path.display());
+            return false;
         }
+        s.saved_ram.clear();
+        s.saved_ram.extend_from_slice(ram);
+        true
     }
 
     fn advance(&mut self, frame: &InputFrame, sampled: Instant) {
         let ui_visible = self.ui.is_visible();
         // A solo game stands still under the menu and while the window is not in front.
         let halted = ui_visible || (self.away && matches!(self.state, State::Solo(_)));
+        if let Some(client) = &mut self.achievements {
+            // Menus still need login and award replies. Never give the client
+            // a network, replay or speculative machine.
+            match &self.state {
+                State::Solo(s) if halted || frame.rewind => {
+                    if !s.rewinding && !halted {
+                        client.reset();
+                    }
+                    client.idle(Some(&s.console));
+                }
+                State::Solo(_) => {} // do_frame includes idle
+                _ => client.idle(None),
+            }
+        }
         match &mut self.state {
             State::Solo(s) => {
                 s.rewinding = !halted && frame.rewind;
@@ -1640,6 +1820,9 @@ impl App {
                         // Only the last frame of a fast-forward tick draws pixels and sound.
                         s.console.set_fast_forward(i + 1 < n);
                         s.console.run_frame(pads);
+                        if let Some(client) = &mut self.achievements {
+                            client.do_frame(&s.console);
+                        }
                     }
                     if self.config.run_ahead && !s.ff_on {
                         let limit = self.config.sprite_limit.applies(s.console.multitap());
@@ -1666,6 +1849,15 @@ impl App {
                             n.interrupted.retain(|(p, _)| *p != peer);
                             if !n.gone.contains(&peer) {
                                 n.gone.push(peer);
+                                if n.me == n.session.host_id() && last_remote_left(n.me, &n.slots, &n.gone) {
+                                    n.waiting = true;
+                                    println!("ebobo: waiting for player frame {}", n.advanced);
+                                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                                    self.replay.stop();
+                                    if let Some(audio) = &mut self.audio {
+                                        audio.clear();
+                                    }
+                                }
                                 let text = format_text(self.ui.text(Text::PeerLeft), n.name_of(peer), 0);
                                 self.ui.toast(&text);
                             }
@@ -1710,13 +1902,11 @@ impl App {
                     self.regroup(auto, None);
                     return;
                 }
-                // A guest left alone has nobody to play with. The host plays on: the room is
-                // open, and whoever left can join again with the same code.
-                if n.me != n.session.host_id() && n.slots.iter().all(|p| *p == n.me || n.gone.contains(p)) {
-                    let text = format_text(self.ui.text(Text::PeerLeft), &n.others(), 0);
-                    self.end_game();
-                    self.ui.show_main();
-                    self.ui.error(&text);
+                // A guest left alone exits. The host keeps polling, even while frozen,
+                // so a returning player's seat request can still trigger a regroup.
+                if n.me != n.session.host_id() && last_remote_left(n.me, &n.slots, &n.gone) {
+                    let room = n.lobby.status();
+                    self.room_failed(room, NetError::Disconnected);
                     return;
                 }
                 // Confirmed saves and checkpoints are identical on every peer; each writes its
@@ -1739,6 +1929,20 @@ impl App {
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 if failed && !std::mem::replace(&mut n.write_failed, true) {
                     self.ui.toast(self.ui.text(Text::StateSaveFailed));
+                }
+                if n.waiting {
+                    self.pump_audio(halted);
+                    return;
+                }
+                if n.session.countdown().is_some() {
+                    if let Err(err) = n.session.advance(&mut n.console, &[]) {
+                        let room = n.lobby.status();
+                        self.room_failed(room, err);
+                        return;
+                    }
+                    n.last_advance = sampled;
+                    self.pump_audio(halted);
+                    return;
                 }
                 // Each request goes to the session once; it keeps the bit until GGRS takes an
                 // input of this player.
@@ -1787,9 +1991,8 @@ impl App {
                         }
                     }
                     Err(err) => {
-                        self.end_game();
-                        self.ui.show_main();
-                        self.net_error(&err);
+                        let room = n.lobby.status();
+                        self.room_failed(room, err);
                         return;
                     }
                 }
@@ -1817,7 +2020,8 @@ impl App {
         let playing = matches!(self.state, State::Solo(_) | State::Net(_));
         // Solo pauses audio with the game and mutes it while rewinding; netplay keeps playing
         // under the menu.
-        let paused = !playing || (halted && matches!(self.state, State::Solo(_))) || rewinding;
+        let paused = !playing || (halted && matches!(self.state, State::Solo(_))) || rewinding
+            || matches!(&self.state, State::Net(n) if n.paused());
         if paused != self.audio_paused {
             audio.set_paused(paused);
             if rewinding {
@@ -1827,7 +2031,7 @@ impl App {
         }
         let (console, stretch) = match &mut self.state {
             State::Solo(s) if !paused => (&mut s.console, 0.0),
-            State::Net(n) => {
+            State::Net(n) if !paused => {
                 let stretch = logic::frame_stretch(n.session.frames_ahead());
                 (&mut n.console, stretch)
             }
@@ -1880,6 +2084,11 @@ impl App {
             self.away,
         );
         self.ui.draw(&mut self.canvas, &mut self.font, &ctx, frame);
+        if let State::Net(n) = &self.state {
+            if n.paused() && !self.ui.is_visible() {
+                self.ui.draw_away(&mut self.canvas, &mut self.font, frame, n.session.countdown(), n.session.is_running());
+            }
+        }
     }
 
     /// F12 / Back+North: the running game's frame ×3 (nearest) as PNG into the pictures folder,
@@ -1933,7 +2142,26 @@ impl App {
     }
 }
 
+/// The transport publishes a room code only after admission. A refused join
+/// must never replace an earlier offer with an unverified destination.
+fn dropped_invite(is_host: bool, code: Option<String>, server: Option<String>, err: &NetError) -> Option<invite::Invite> {
+    if is_host || !matches!(err, NetError::Disconnected | NetError::Server(_) | NetError::Io(_) | NetError::Timeout) {
+        return None;
+    }
+    Some(invite::Invite { code: code?, server })
+}
+
+/// A device may own several seats. Neither an idle host seat nor a local
+/// multiplayer game with no remote devices is a lost connection.
+fn last_remote_left(me: PeerId, slots: &[PeerId], gone: &[PeerId]) -> bool {
+    slots.iter().any(|&p| p != me) && slots.iter().all(|&p| p == me || gone.contains(&p))
+}
+
 impl Net {
+    fn paused(&self) -> bool {
+        self.waiting || self.session.countdown().is_some()
+    }
+
     /// A peer's name, from its first seat somebody plays (an idle seat carries the host's id
     /// and no name).
     fn name_of(&self, peer: PeerId) -> &str {
@@ -1942,19 +2170,6 @@ impl Net {
             .and_then(|i| self.names.get(i))
             .map(String::as_str)
             .unwrap_or("?")
-    }
-
-    /// Names of every remote player, comma separated, each once (a device may hold several
-    /// seats).
-    fn others(&self) -> String {
-        let mut peers: Vec<PeerId> = Vec::new();
-        for p in &self.slots {
-            if *p != self.me && !peers.contains(p) {
-                peers.push(*p);
-            }
-        }
-        let names: Vec<&str> = peers.iter().map(|p| self.name_of(*p)).collect();
-        names.join(", ")
     }
 
     /// Name of the player on controller `slot`, short enough for a toast; an idle seat names
@@ -2071,6 +2286,7 @@ fn make_ctx<'a>(
             stalled: false,
             save_slot: Some((s.slot, s.slot_times[s.slot as usize])),
             slot_thumb: s.slot_thumbs[s.slot as usize].as_deref(),
+            can_undo_load: s.before_load.is_some(),
             can_load: false,
             can_save: true,
             host: false,
@@ -2080,12 +2296,13 @@ fn make_ctx<'a>(
             rom_name: &n.rom_name,
             netplay: true,
             names: &n.names,
-            stats: Some(&n.stats),
+            stats: (!n.paused()).then_some(&n.stats),
             notice,
             desync: n.desync,
-            stalled: n.last_advance.elapsed() > STALL_DIM_AFTER,
+            stalled: !n.paused() && n.last_advance.elapsed() > STALL_DIM_AFTER,
             save_slot: None,
             slot_thumb: None,
+            can_undo_load: false,
             can_load: n.session.has_save(),
             can_save: n.saves.allows(n.me, n.session.host_id()),
             host: n.me == n.session.host_id(),
@@ -2117,6 +2334,88 @@ mod tests {
         assert_eq!(v.status(now, false), WatchState::Available);
         assert_eq!(v.status(now + Duration::from_secs(4), false), WatchState::Waiting);
         assert!(v.picture.is_none());
+    }
+
+    #[test]
+    fn rejoin_only_after_a_guest_loses_an_established_code_room() {
+        let code = || Some("K7QPA".to_string());
+        let server = || Some("https://play.example/friends".to_string());
+        let lost = NetError::Disconnected;
+        assert_eq!(dropped_invite(false, code(), server(), &lost), Some(invite::Invite {
+            code: "K7QPA".into(), server: server(),
+        }));
+        assert_eq!(dropped_invite(true, code(), server(), &lost), None);
+        assert_eq!(dropped_invite(false, None, None, &lost), None, "direct IP");
+        assert_eq!(dropped_invite(false, None, server(), &NetError::Server("offline".into())), None);
+        assert_eq!(dropped_invite(false, code(), server(), &NetError::HostLeft), None, "room closed");
+    }
+
+    #[test]
+    fn only_the_last_remote_device_leaving_pauses_the_host() {
+        let (me, a, b) = (PeerId(2), PeerId(0), PeerId(1));
+        assert!(!last_remote_left(me, &[me, me], &[]));
+        assert!(!last_remote_left(me, &[me, a, a, b], &[a]));
+        assert!(last_remote_left(me, &[me, a, a, b], &[a, b]));
+        assert!(last_remote_left(me, &[me, a, me, a], &[a]));
+    }
+
+    #[test]
+    fn solo_undo_load_survives_bad_slots_and_restores_original_timing() {
+        use ebobo_console::Region;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot.state");
+        let mut rom = vec![0; 16 + 0x4000 + 0x2000];
+        rom[..7].copy_from_slice(b"NES\x1a\x01\x01\x02");
+        let mut saved = Console::new(&rom, Some(Region::Pal)).unwrap();
+        saved.load_battery_ram(&[22]);
+        slots::save(&saved, &slot).unwrap();
+        let mut live = Console::new(&rom, Some(Region::Ntsc)).unwrap();
+        live.load_battery_ram(&[11]);
+        let original = live.state_hash();
+        let mut solo = Solo {
+            console: live,
+            run_ahead: RunAhead { rom, preview: None },
+            show_prediction: false,
+            name: String::new(),
+            save_path: None,
+            saved_ram: Vec::new(),
+            battery_at: Instant::now(),
+            moment: None,
+            moment_at: Instant::now(),
+            slot: 0,
+            slot_times: Default::default(),
+            slot_thumbs: Default::default(),
+            before_load: None,
+            rewind: rewind::Ring::new(1024, 1024),
+            since_snapshot: 0,
+            rewinding: false,
+            ff_on: false,
+            ff_held: false,
+        };
+        assert!(!solo.undo_load());
+        solo.load_slot(&slot).unwrap();
+        assert_eq!(solo.console.region(), Region::Pal);
+        assert_eq!(solo.console.battery_ram().unwrap()[0], 22);
+        solo.rewind.push((solo.console.snapshot(), [0; 4]));
+        slots::write(&slot, b"broken").unwrap();
+        assert!(solo.load_slot(&slot).is_err());
+        assert!(!solo.rewind.is_empty());
+        assert!(solo.undo_load());
+        assert_eq!(solo.console.region(), Region::Ntsc);
+        assert_eq!(solo.console.state_hash(), original);
+        assert!(solo.rewind.is_empty());
+        assert!(!solo.undo_load());
+
+        slots::save(&saved, &slot).unwrap();
+        solo.load_slot(&slot).unwrap();
+        solo.console.load_battery_ram(&[33]);
+        solo.load_slot(&slot).unwrap();
+        assert!(solo.undo_load());
+        assert_eq!(solo.console.battery_ram().unwrap()[0], 33);
+        solo.load_slot(&slot).unwrap();
+        solo.reset();
+        assert!(!solo.undo_load());
     }
 
     #[test]

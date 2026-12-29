@@ -190,14 +190,18 @@ impl Bus {
 
     /// Side-effect-free CPU address space read.
     pub fn peek(&self, addr: u16) -> u8 {
+        self.peek_mapped(addr).unwrap_or(self.s.open_bus)
+    }
+
+    pub fn peek_mapped(&self, addr: u16) -> Option<u8> {
         let s = &self.s;
         match addr {
-            0x0000..=0x1FFF => s.ram[(addr & 0x7FF) as usize],
-            0x2000..=0x3FFF => s.ppu.peek_register(addr),
-            0x4015 => s.apu.peek_status() | (s.open_bus & 0x20),
-            0x4016 | 0x4017 => s.port_bits((addr & 1) as usize, self.famicom_adapter),
-            0x4020..=0xFFFF => s.cart.cpu_peek(addr).unwrap_or(s.open_bus),
-            _ => s.open_bus,
+            0x0000..=0x1FFF => Some(s.ram[(addr & 0x7FF) as usize]),
+            0x2000..=0x3FFF => Some(s.ppu.peek_register(addr)),
+            0x4015 => Some(s.apu.peek_status() | (s.open_bus & 0x20)),
+            0x4016 | 0x4017 => Some(s.port_bits((addr & 1) as usize, self.famicom_adapter)),
+            0x4020..=0xFFFF => s.cart.cpu_peek(addr),
+            _ => None,
         }
     }
 

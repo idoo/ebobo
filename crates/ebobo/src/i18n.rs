@@ -1,4 +1,10 @@
-//! UI languages. Owner: ui slice.
+//! UI languages. Country and encoding suffixes do not change the selected catalogue.
+
+mod de;
+mod es;
+mod fr;
+mod pt;
+mod sv;
 
 use std::sync::LazyLock;
 
@@ -6,17 +12,41 @@ use ebobo_net::NetError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
-    Ru,
     En,
+    Ru,
+    De,
+    Es,
+    Fr,
+    Pt,
+    Sv,
 }
 
 impl Lang {
-    /// `Config::lang` value ("ru"/"en") or the system language when `None`/unknown.
+    pub(crate) const ALL: [Lang; 7] = [Self::En, Self::Ru, Self::De, Self::Es, Self::Fr, Self::Pt, Self::Sv];
+
+    fn parse(value: &str) -> Option<Lang> {
+        let code = value.trim().split(['-', '_', '.', '@']).next()?;
+        Self::ALL.into_iter().find(|lang| lang.code().eq_ignore_ascii_case(code))
+    }
+
     pub fn resolve(config: Option<&str>) -> Lang {
-        match config.map(|s| s.trim().to_ascii_lowercase()) {
-            Some(s) if s.starts_with("ru") => Lang::Ru,
-            Some(s) if s.starts_with("en") => Lang::En,
-            _ => system_lang(),
+        config.and_then(Self::parse).unwrap_or_else(|| *SYSTEM_LANG)
+    }
+
+    pub(crate) fn cycle(self, step: i32) -> Self {
+        let at = Self::ALL.iter().position(|&lang| lang == self).unwrap();
+        Self::ALL[(at as i64 + i64::from(step)).rem_euclid(Self::ALL.len() as i64) as usize]
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Ru => "Русский",
+            Self::De => "Deutsch",
+            Self::Es => "Español",
+            Self::Fr => "Français",
+            Self::Pt => "Português",
+            Self::Sv => "Svenska",
         }
     }
 
@@ -25,20 +55,37 @@ impl Lang {
         match self {
             Lang::Ru => "ru",
             Lang::En => "en",
+            Lang::De => "de",
+            Lang::Es => "es",
+            Lang::Fr => "fr",
+            Lang::Pt => "pt",
+            Lang::Sv => "sv",
         }
     }
 
     pub(crate) fn tr(self, s: S) -> &'static str {
-        let (ru, en) = s.pair();
         match self {
-            Lang::Ru => ru,
-            Lang::En => en,
+            Lang::Ru => s.pair().0,
+            Lang::En => s.pair().1,
+            Lang::De => de::tr(s),
+            Lang::Es => es::tr(s),
+            Lang::Fr => fr::tr(s),
+            Lang::Pt => pt::tr(s),
+            Lang::Sv => sv::tr(s),
         }
     }
 
     /// Title, cause, and what to do for a network failure.
     pub(crate) fn net_error(self, err: &NetError) -> [&'static str; 3] {
-        let ru = self == Lang::Ru;
+        let ru = match self {
+            Lang::De => return de::net_error(err),
+            Lang::Es => return es::net_error(err),
+            Lang::Fr => return fr::net_error(err),
+            Lang::Pt => return pt::net_error(err),
+            Lang::Sv => return sv::net_error(err),
+            Lang::Ru => true,
+            Lang::En => false,
+        };
         let pick = |r: [&'static str; 3], e: [&'static str; 3]| if ru { r } else { e };
         match err {
             NetError::Server(_) => pick(
@@ -102,45 +149,21 @@ impl Lang {
 }
 
 static SYSTEM_LANG: LazyLock<Lang> = LazyLock::new(|| {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(v) = std::env::var(var) {
-            if v.is_empty() || v == "C" || v == "POSIX" {
-                continue;
+    // Desktop systems often inherit a shell's en_US.UTF-8 while the UI is in
+    // another language. SDL reports the OS preferences in priority order.
+    #[cfg(any(target_os = "macos", windows))]
+    if let Some(lang) = sdl2::locale::get_preferred_locales().find_map(|l| Lang::parse(&l.lang)) {
+        return lang;
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if let Some(lang) = value.split(':').find_map(Lang::parse) {
+                return lang;
             }
-            return if v.to_ascii_lowercase().starts_with("ru") { Lang::Ru } else { os_lang().unwrap_or(Lang::En) };
         }
     }
-    os_lang().unwrap_or(Lang::En)
+    Lang::En
 });
-
-fn system_lang() -> Lang {
-    *SYSTEM_LANG
-}
-
-/// macOS preferred languages (`defaults read -g AppleLanguages`): Russian when the first
-/// listed language is Russian or any listed one is when no env var decides.
-#[cfg(target_os = "macos")]
-fn os_lang() -> Option<Lang> {
-    let out = std::process::Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if text.contains("ru") {
-        Some(Lang::Ru)
-    } else {
-        None
-    }
-}
-
-/// Windows sets no language variable: Russian when it is among the user's preferred languages
-/// (asked through SDL).
-#[cfg(windows)]
-fn os_lang() -> Option<Lang> {
-    sdl2::locale::get_preferred_locales().any(|l| l.lang.eq_ignore_ascii_case("ru")).then_some(Lang::Ru)
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn os_lang() -> Option<Lang> {
-    None
-}
 
 /// Every fixed UI string; `Lang::tr` picks the language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +175,9 @@ pub(crate) enum S {
     HomeAddGames,
     HomeSettings,
     ClearSearch,
+    Rejoin,
+    RejoinWatch,
+    ForgetRoom,
     JoinByCode,
     PlaySolo,
     ByIp,
@@ -161,6 +187,20 @@ pub(crate) enum S {
     PickRomHost,
     PickRomDirect,
     Rescan,
+    Folders,
+    RomFolders,
+    AddFolder,
+    UseFolder,
+    FolderLocations,
+    FolderLoading,
+    FolderInaccessible,
+    FolderUnsupported,
+    FolderIncluded,
+    FolderAdded,
+    FolderRemoved,
+    RemoveFolder,
+    KeepFiles,
+    NoSubfolders,
     NoRoms,
     PutRomsIn,
     PutRomsKinds,
@@ -211,6 +251,96 @@ pub(crate) enum S {
     MenuHintKeys,
     InputDelay,
     RunAhead,
+    Achievements,
+    RaUsername,
+    RaPassword,
+    RaNeedUser,
+    RaNeedPassword,
+    RaLoginOk,
+    RaLoginFailed,
+    RaEmpty,
+    RaCount,
+    RaUnknownGame,
+    RaLoadFailed,
+    RaUnlock,
+    RaServerError,
+    RaDisconnected,
+    RaReconnected,
+    RaSolo,
+    RaSession,
+    RaNoPassword,
+    RaLogin,
+    RaFailed,
+    RaCheck,
+    RaRetry,
+    RaPending,
+    RaOffline,
+    RaSignedIn,
+    RaNoAwards,
+    RaUnlocked,
+    RaLogout,
+    NoSound,
+    GroupFailed,
+    TransferHost,
+    SwitchGame,
+    DefaultGroup,
+    Group,
+    AddGroup,
+    GroupNote,
+    MakeHost,
+    GroupName,
+    PadTest,
+    GameGroup,
+    StallsLabel,
+    RollsLabel,
+    MaxLabel,
+    FrameLatency,
+    NoteCheckPad,
+    NoteMods,
+    NoteClips,
+    CloudSync,
+    CloudFolder,
+    CloudChange,
+    CloudStop,
+    CloudSetup,
+    CloudScope,
+    CloudReading,
+    CloudConflict,
+    CloudLocal,
+    CloudRemote,
+    CloudBackups,
+    CloudOffline,
+    CloudFailed,
+    CloudFolderError,
+    CloudPending,
+    Remap,
+    RemapReset,
+    RemapUndo,
+    RemapReadError,
+    RemapWriteError,
+    RemapUp,
+    RemapDown,
+    RemapLeft,
+    RemapRight,
+    RemapTurboA,
+    RemapTurboB,
+    ExportProgress,
+    ImportProgress,
+    ProgressBusy,
+    ProgressEmpty,
+    ProgressMissing,
+    ProgressInvalid,
+    ProgressFailed,
+    ProgressSame,
+    ProgressExported,
+    ProgressImported,
+    ProgressReplaceLocal,
+    ProgressReplaceFile,
+    ProgressLocal,
+    ProgressArchive,
+    ProgressBackup,
+    ProgressReplace,
+    ProgressWillBackup,
     SaveClip,
     PlayClip,
     ClipSaved,
@@ -260,6 +390,11 @@ pub(crate) enum S {
     Resume,
     SaveState,
     LoadState,
+    UndoLoad,
+    LoadUndone,
+    HintLoad,
+    RewindShort,
+    SpeedShort,
     Reset,
     ResetAll,
     ExitToMenu,
@@ -278,6 +413,10 @@ pub(crate) enum S {
     PlayerOrder,
     PeerInterrupted,
     PeerLeft,
+    AwaitingReturn,
+    ContinueAlone,
+    SyncingGame,
+    ResumingGame,
     Desync,
     WaitForRewind,
     RestoringParty,
@@ -414,15 +553,32 @@ impl S {
             HomeAddGames => ("Как добавить игры NES и Sega", "Add NES or Genesis games"),
             HomeSettings => ("Имя, экран, звук и язык", "Name, display, sound, language"),
             ClearSearch => ("Сброс", "Clear"),
+            Rejoin => ("Вернуться в комнату", "Rejoin room"),
+            RejoinWatch => ("Снова смотреть", "Resume watching"),
+            ForgetRoom => ("Забыть", "Forget"),
             JoinByCode => ("Войти по коду", "Join by code"),
             PlaySolo => ("Играть одному", "Play solo"),
             ByIp => ("Подключение по IP", "Connect by IP"),
             Settings => ("Настройки", "Settings"),
             Quit => ("Выход", "Quit"),
             PickRomSolo => ("Выбери игру", "Pick a game"),
-            PickRomHost => ("Игра для комнаты", "Game for the room"),
+            PickRomHost => ("Игра в комнате", "Room game"),
             PickRomDirect => ("Игра для хоста", "Game to host"),
             Rescan => ("Обновить список", "Rescan"),
+            Folders => ("Папки", "Folders"),
+            RomFolders => ("Папки с играми", "Game folders"),
+            AddFolder => ("Добавить папку", "Add folder"),
+            UseFolder => ("Выбрать эту папку", "Use this folder"),
+            FolderLocations => ("Где искать?", "Locations"),
+            FolderLoading => ("Читаем папки", "Reading folders"),
+            FolderInaccessible => ("Не удалось открыть папку", "Can't open this folder"),
+            FolderUnsupported => ("Имя папки не в UTF-8", "Folder name isn't UTF-8"),
+            FolderIncluded => ("Уже ищем игры в этой папке", "Already scanning this folder"),
+            FolderAdded => ("Папка добавлена", "Folder added"),
+            FolderRemoved => ("Папка убрана из списка", "Folder removed from list"),
+            RemoveFolder => ("Убрать из списка", "Remove from list"),
+            KeepFiles => ("Файлы останутся на месте", "Your files stay on disk"),
+            NoSubfolders => ("Нет вложенных папок", "No subfolders"),
             NoRoms => ("Игры не найдены", "No games found"),
             PutRomsIn => ("Положи игры NES или Sega", "Put NES or Genesis games"),
             PutRomsKinds => ("(.nes .md .gen .zip) в:", "(.nes .md .gen .zip) in:"),
@@ -473,6 +629,96 @@ impl S {
             MenuHintKeys => ("Меню: Esc", "Menu: Esc"),
             InputDelay => ("Задержка ввода", "Input delay"),
             RunAhead => ("Опережение соло", "Solo run-ahead"),
+            Achievements => ("RetroAchievements", "RetroAchievements"),
+            RaUsername => ("Логин RetroAchievements", "RetroAchievements username"),
+            RaPassword => ("Пароль RetroAchievements", "RetroAchievements password"),
+            RaNeedUser => ("Введите логин", "Enter your username"),
+            RaNeedPassword => ("Введите пароль", "Enter your password"),
+            RaLoginOk => ("RA: вход выполнен", "RetroAchievements: signed in"),
+            RaLoginFailed => ("Ошибка входа RetroAchievements", "RetroAchievements login failed"),
+            RaEmpty => ("В игре нет достижений", "No achievements in this game"),
+            RaCount => ("Достижения", "Achievements"),
+            RaUnknownGame => ("RA: игра не распознана", "RA: game not recognized"),
+            RaLoadFailed => ("Ошибка загрузки достижений", "Could not load achievements"),
+            RaUnlock => ("Достижение", "Unlocked"),
+            RaServerError => ("RA: ошибка сервера", "RA: server error"),
+            RaDisconnected => ("RA: нет связи с сервером", "RA: server disconnected"),
+            RaReconnected => ("RA: связь восстановлена", "RA: reconnected"),
+            RaSolo => ("Только соло, без хардкора", "Solo only, softcore"),
+            RaSession => ("Вход на один сеанс", "Sign in for this session"),
+            RaNoPassword => ("Пароль не сохраняется", "Password is not saved"),
+            RaLogin => ("Войти", "Sign in"),
+            RaFailed => ("Не удалось войти", "Sign-in failed"),
+            RaCheck => ("Проверьте логин, пароль и сеть", "Check login and connection"),
+            RaRetry => ("Повторить", "Try again"),
+            RaPending => ("Вход...", "Signing in..."),
+            RaOffline => ("Нет связи", "Offline"),
+            RaSignedIn => ("Вход выполнен", "Signed in"),
+            RaNoAwards => ("Нет достижений", "No achievements"),
+            RaUnlocked => ("Открыто", "Unlocked"),
+            RaLogout => ("Выйти из аккаунта", "Sign out"),
+            NoSound => ("Звук недоступен", "No sound device"),
+            GroupFailed => ("Не удалось сохранить группу", "Could not save group"),
+            TransferHost => ("Передать комнату?", "Transfer host?"),
+            SwitchGame => ("Сменить игру", "Change game"),
+            DefaultGroup => ("Общая", "Default"),
+            Group => ("Группа", "Group"),
+            AddGroup => ("Новая группа", "New group"),
+            GroupNote => ("У каждой группы свои сохранения", "Each group has its own saves"),
+            MakeHost => ("Передать", "Make host"),
+            GroupName => ("Название группы", "Group name"),
+            PadTest => ("Тест:", "Test:"),
+            GameGroup => ("Игра и группа", "Game / group"),
+            StallsLabel => ("пауз", "stalls"),
+            RollsLabel => ("откатов", "rolls"),
+            MaxLabel => ("до", "max"),
+            FrameLatency => ("Ввод-кадр", "Input-frame"),
+            NoteCheckPad => ("Проверь геймпад в комнате перед стартом", "Check your controller in the room before starting"),
+            NoteMods => ("Моды IPS и BPS рядом с игрой", "Play IPS and BPS mods alongside the original"),
+            NoteClips => ("Клипы и общая перемотка в меню паузы", "Save clips and rewind together from the pause menu"),
+            CloudSync => ("Облачные сохранения", "Cloud saves"),
+            CloudFolder => ("Выбрать папку", "Choose synced folder"),
+            CloudChange => ("Сменить папку", "Change folder"),
+            CloudStop => ("Отключить", "Turn off"),
+            CloudSetup => ("На всех устройствах выбери одну папку в iCloud, Dropbox или другом облаке.", "Choose the same folder in iCloud, Dropbox or another sync service on each device."),
+            CloudScope => ("Одиночная игра: прогресс и слоты при запуске и выходе. Без ROM.", "Solo progress and slots sync on launch and exit. No ROMs."),
+            CloudReading => ("Проверяем сохранения", "Checking saves"),
+            CloudConflict => ("С какой копии продолжить?", "Which save should we use?"),
+            CloudLocal => ("Здесь", "Local"),
+            CloudRemote => ("Облако", "Cloud"),
+            CloudBackups => ("Остальные копии останутся в резерве.", "Other versions stay backed up."),
+            CloudOffline => ("Играем без облака", "Playing without cloud saves"),
+            CloudFailed => ("Копии изменились или недоступны. Проверь папку и открой игру снова.", "Saves changed or unavailable. Check the folder and reopen the game."),
+            CloudFolderError => ("Не удалось записать в папку. Проверь доступ или выбери другую.", "Cannot write to that folder. Check access or choose another folder."),
+            CloudPending => ("Пока только на устройстве", "Saved on this device for now"),
+            Remap => ("Назначить кнопки", "Map buttons"),
+            RemapReset => ("Сбросить назначения", "Restore defaults"),
+            RemapUndo => ("Отменить сброс", "Undo reset"),
+            RemapReadError => ("Раскладка не загрузилась", "Could not load button map"),
+            RemapWriteError => ("Раскладка не сохранена. Проверь доступ к папке настроек и место на диске.", "Button map not saved. Check access to the settings folder and free space."),
+            RemapUp => ("Вверх", "Up"),
+            RemapDown => ("Вниз", "Down"),
+            RemapLeft => ("Влево", "Left"),
+            RemapRight => ("Вправо", "Right"),
+            RemapTurboA => ("Турбо A", "Turbo A"),
+            RemapTurboB => ("Турбо B", "Turbo B"),
+            ExportProgress => ("Экспорт прохождения", "Export progress"),
+            ImportProgress => ("Импорт прохождения", "Import progress"),
+            ProgressBusy => ("Перенос сохранений…", "Transferring saves…"),
+            ProgressEmpty => ("Нет сохранений для экспорта", "No saves to export"),
+            ProgressMissing => ("Выбери папку с файлом", "Choose the folder containing"),
+            ProgressInvalid => ("Сохранения повреждены или не подходят к игре. Проверь версию игры и архив.", "Invalid saves or wrong game. Check the game version and archive."),
+            ProgressFailed => ("Не удалось перенести сохранения. Проверь доступ к папке и место на диске.", "Transfer failed. Check folder access and free space."),
+            ProgressSame => ("Сохранения уже совпадают", "Saves already match"),
+            ProgressExported => ("Экспорт завершён", "Progress exported"),
+            ProgressImported => ("Прохождение загружено", "Progress imported"),
+            ProgressReplaceLocal => ("Заменить все сохранения?", "Replace all local saves?"),
+            ProgressReplaceFile => ("Заменить архив?", "Replace archive?"),
+            ProgressLocal => ("Здесь", "Local"),
+            ProgressArchive => ("Архив", "File"),
+            ProgressBackup => ("Копия старых данных:", "Previous saves backed up:"),
+            ProgressReplace => ("Заменить", "Replace"),
+            ProgressWillBackup => ("Сохраним резервную копию.", "A backup will be kept."),
             SaveClip => ("Сохранить клип", "Save clip"),
             PlayClip => ("Посмотреть повтор", "Watch replay"),
             ClipSaved => ("Клип: {name}", "Clip: {name}"),
@@ -520,8 +766,13 @@ impl S {
             Paused => ("Пауза", "Paused"),
             NetRunning => ("Игра у всех идёт дальше", "The game keeps running"),
             Resume => ("Продолжить", "Resume"),
-            SaveState => ("Сохранить (F5)", "Save state (F5)"),
-            LoadState => ("Загрузить (F7)", "Load state (F7)"),
+            SaveState => ("Сохранить", "Save state"),
+            LoadState => ("Загрузить", "Load state"),
+            UndoLoad => ("Отменить загрузку", "Undo last load"),
+            LoadUndone => ("Загрузка отменена", "Load undone"),
+            HintLoad => ("Загрузка: зажми {keys} 0,6 с", "Load: hold {keys} for 0.6 s"),
+            RewindShort => ("Перемотка", "Rewind"),
+            SpeedShort => ("Ускорение", "Fast-forward"),
             Reset => ("Сброс", "Reset"),
             ResetAll => ("Сброс для всех", "Reset for everyone"),
             ExitToMenu => ("Выйти в меню", "Exit to menu"),
@@ -540,11 +791,15 @@ impl S {
             PlayerOrder => ("Игрок 1: кто первым нажал", "Player 1: first to press"),
             PeerInterrupted => ("Ждём игрока {name}... {secs} с", "Waiting for {name}... {secs} s"),
             PeerLeft => ("{name} вышел из игры", "{name} left the game"),
+            AwaitingReturn => ("Ждём возвращения игрока", "Waiting for a player"),
+            ContinueAlone => ("Продолжить одному", "Continue alone"),
+            SyncingGame => ("Синхронизация…", "Syncing game…"),
+            ResumingGame => ("Продолжаем через", "Resuming in"),
             Desync => ("Рассинхрон! Игры разошлись", "Desync! Games diverged"),
             WaitForRewind => ("Ещё нет 5 секунд игры", "Play for 5 seconds first"),
             RestoringParty => ("Восстанавливаем игру", "Restoring game"),
             StateSaved => ("Сохранено", "State saved"),
-            StateLoaded => ("Загружено", "State loaded"),
+            StateLoaded => ("Загружено. Отмена в меню паузы", "Loaded. Pause to undo"),
             NoQuickSave => ("Нет сохранения", "No saved state"),
             Slot => ("Слот", "Slot"),
             SlotEmpty => ("пусто", "empty"),
@@ -696,8 +951,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn translations_preserve_game_data() {
+        use S::*;
+        for key in [ClipSaved, HintLoad, PeerInterrupted, PeerLeft, MinAgo, HoursAgo,
+            DaysAgo, ScreenshotSaved, UpdatingTo, HintRewind, HintFastForward, HintScreenshot,
+            NetSaved, NetLoaded, SearchTitle, PlayedDays, PlayedWeeks, PlayedMonths, PlayedYears,
+            ToastHidden, ToastUnhidden, OpenMapper]
+        {
+            for lang in Lang::ALL {
+                let text = lang.tr(key);
+                for field in ["{name}", "{keys}", "{secs}", "{text}", "{n}"] {
+                    assert_eq!(text.matches(field).count(), Lang::En.tr(key).matches(field).count(),
+                        "{lang:?} {key:?}: {text} ({field})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolve_explicit() {
         assert_eq!(Lang::resolve(Some("ru")), Lang::Ru);
         assert_eq!(Lang::resolve(Some("en")), Lang::En);
+        assert_eq!(Lang::resolve(Some("pt_BR.UTF-8")), Lang::Pt);
+        assert_eq!(Lang::resolve(Some("SV-se")), Lang::Sv);
+        assert_eq!(Lang::parse("fr_CA"), Some(Lang::Fr));
+        assert_eq!(Lang::parse("english"), None);
+        for lang in Lang::ALL {
+            assert_eq!(Lang::resolve(Some(lang.code())), lang);
+            assert_eq!(lang.cycle(1).cycle(-1), lang);
+            assert_ne!(lang, lang.cycle(1));
+        }
     }
 }

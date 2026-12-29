@@ -198,6 +198,8 @@ pub struct GameStart {
     pub resume: Option<ResumeInfo>,
     /// Who may save in this game, as the host set it in the room.
     pub saves: SavePolicy,
+    /// All players agreed to run three seconds of neutral rollback frames before play.
+    pub countdown: bool,
 }
 
 /// Handle to the lobby thread.
@@ -316,7 +318,13 @@ impl Lobby {
     /// passes the game's state as `resume`; Start then continues from it with whoever is in
     /// the room. A guest passes `None` and waits for the host as in any room.
     pub fn regroup(&self, link: Link, gone: Vec<PeerId>, resume: Option<Resume>) {
-        let _ = self.cmd.send(Cmd::Regroup { link, gone, resume });
+        let _ = self.cmd.send(Cmd::Regroup { link, gone, resume, countdown: false });
+    }
+
+    /// The last remote device left and a player has now asked to return. Keep
+    /// the countdown attached to this state transfer, including on a retry.
+    pub fn regroup_after_disconnect(&self, link: Link, gone: Vec<PeerId>, resume: Resume) {
+        let _ = self.cmd.send(Cmd::Regroup { link, gone, resume: Some(resume), countdown: true });
     }
 
     /// Leaves the room (BYE/leave to peers) and stops the thread.
@@ -343,7 +351,7 @@ enum Cmd {
     SetSeats(u8),
     MoveSeat(usize, bool),
     SetSaves(SavePolicy),
-    Regroup { link: Link, gone: Vec<PeerId>, resume: Option<Resume> },
+    Regroup { link: Link, gone: Vec<PeerId>, resume: Option<Resume>, countdown: bool },
     Leave,
 }
 
@@ -608,6 +616,8 @@ struct Peer {
     ctrl: Ctrl,
     rom: RomState,
     ready: bool,
+    /// Optional capability on `ready`; a legacy guest must never run ahead.
+    countdown: bool,
     links: Vec<u8>,
     xfer: Option<Xfer>,
     sent_players: Option<String>,
@@ -635,6 +645,7 @@ impl Peer {
             },
             rom: RomState::Unknown,
             ready: false,
+            countdown: false,
             links: Vec::new(),
             xfer: None,
             sent_players: None,
@@ -647,6 +658,7 @@ impl Peer {
 
 struct PendingStart {
     acks: Vec<(PeerId, u32)>,
+    countdown: bool,
     deadline: Instant,
     slots: Vec<PeerId>,
     idle: Vec<usize>,
@@ -711,6 +723,7 @@ struct Worker {
     saves: SavePolicy,
     /// This room came back from a running game (`regroup`): Start continues that game.
     regrouped: bool,
+    countdown: bool,
     /// The devices that played the interrupted game and are still here; their seats stay put.
     veterans: Vec<PeerId>,
 }
@@ -792,7 +805,7 @@ fn run(
                 Ok(Cmd::SetSeats(n)) => w.set_seats(n),
                 Ok(Cmd::MoveSeat(seat, up)) => w.move_seat(seat, up),
                 Ok(Cmd::SetSaves(p)) => w.set_saves(p),
-                Ok(Cmd::Regroup { link, gone, resume }) => w.regroup(link, gone, resume),
+                Ok(Cmd::Regroup { link, gone, resume, countdown }) => w.regroup(link, gone, resume, countdown),
                 Ok(Cmd::Leave) | Err(TryRecvError::Disconnected) => {
                     w.leave();
                     return;
@@ -805,8 +818,8 @@ fn run(
             // gives it back or the room is left.
             w.publish();
             match idle(&cmds) {
-                Some((link, gone, resume)) => {
-                    w.regroup(link, gone, resume);
+                Some((link, gone, resume, countdown)) => {
+                    w.regroup(link, gone, resume, countdown);
                     continue;
                 }
                 None => return,
@@ -825,10 +838,10 @@ fn run(
 
 /// Waits, with nothing to drive, for the game to give the mesh back (`Some`: what
 /// `Lobby::regroup` passed) or for `Leave` / the handle being dropped (`None`).
-fn idle(cmds: &Receiver<Cmd>) -> Option<(Link, Vec<PeerId>, Option<Resume>)> {
+fn idle(cmds: &Receiver<Cmd>) -> Option<(Link, Vec<PeerId>, Option<Resume>, bool)> {
     while let Ok(cmd) = cmds.recv() {
         match cmd {
-            Cmd::Regroup { link, gone, resume } => return Some((link, gone, resume)),
+            Cmd::Regroup { link, gone, resume, countdown } => return Some((link, gone, resume, countdown)),
             Cmd::Leave => return None,
             _ => {}
         }
@@ -981,6 +994,7 @@ impl Worker {
             want_seats: 1,
             saves: SavePolicy::Everyone,
             regrouped: false,
+            countdown: false,
             veterans: Vec::new(),
         }
     }
@@ -1012,6 +1026,7 @@ impl Worker {
             "order": self.order.iter().map(|p| p.0).collect::<Vec<_>>(),
             "veterans": self.veterans.iter().map(|p| p.0).collect::<Vec<_>>(),
             "game": self.game_id, "company": self.company_id, "regrouped": self.regrouped,
+            "countdown": self.countdown,
             "saves": self.saves.as_str(), "state": state,
         });
         if self.mesh.as_mut().is_some_and(|m| m.transfer_host(id, data)) {
@@ -1089,6 +1104,7 @@ impl Worker {
         self.company_id = data["company"].as_u64().unwrap_or(0) as u32;
         self.saves = SavePolicy::parse(data["saves"].as_str());
         self.regrouped = data["regrouped"].as_bool().unwrap_or(false);
+        self.countdown = data["countdown"] == true;
         if let Some(mesh) = &self.mesh {
             // Keep the CTRL counter: reusing a ping sequence would make a newly
             // seated viewer ignore its first game announcement.
@@ -1487,6 +1503,7 @@ impl Worker {
             }
             "ready" => {
                 p.ready = true;
+                p.countdown = v["countdown"] == true;
                 p.links = v["links"]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u8).collect())
@@ -1591,7 +1608,8 @@ impl Worker {
                 // The kind travels with the start: the `players` message that announced it may
                 // still be on its way.
                 let resume = state.as_ref().and_then(|_| resume_of(&v["state"]));
-                self.hand_over(slots, idle, delay, delay_auto, four, rom, rom_name, region, state, resume);
+                let countdown = state.is_some() && v["countdown"] == true;
+                self.hand_over(slots, idle, delay, delay_auto, four, rom, rom_name, region, state, resume, countdown);
             }
             _ => {}
         }
@@ -1818,7 +1836,7 @@ impl Worker {
             let links: Vec<u8> = self.routed().iter().map(|p| p.0).collect();
             let host_routed = self.peers.get(&self.host_id).is_some_and(|p| p.route.is_some());
             if host_routed && self.sent_links.as_ref() != Some(&links) {
-                self.send_ctrl(self.host_id, json!({"t": "ready", "game": self.game_id, "links": links}));
+                self.send_ctrl(self.host_id, json!({"t": "ready", "game": self.game_id, "links": links, "countdown": true}));
                 self.sent_links = Some(links);
             }
         }
@@ -2012,6 +2030,13 @@ impl Worker {
         if !idle.is_empty() {
             msg["idle"] = json!(idle);
         }
+        // `players` may be lost or arrive after `start`. Negotiate once, after
+        // state delivery, then put the result in the authoritative start itself.
+        let countdown = self.regrouped && self.countdown && state.is_some()
+            && slots.iter().any(|&p| p != me) && self.seated().all(|(_, p)| p.countdown);
+        if countdown {
+            msg["countdown"] = json!(true);
+        }
         let resume = state.as_ref().and_then(|_| self.resume_info());
         if let Some((id, crc, bytes)) = &state {
             let mut announce = json!({"id": id, "size": bytes.len(), "crc32": format!("{crc:08x}")});
@@ -2026,6 +2051,7 @@ impl Worker {
         let state = state.map(|(_, _, bytes)| bytes);
         self.pending_start = Some(PendingStart {
             acks,
+            countdown,
             deadline: Instant::now() + START_ACK_WAIT,
             slots,
             idle,
@@ -2049,7 +2075,7 @@ impl Worker {
         let Some(ps) = self.pending_start.take() else { return };
         let Some(hr) = self.host_rom.as_ref() else { return };
         let (rom, name, region) = (hr.bytes.as_ref().clone(), hr.name.clone(), hr.region);
-        self.hand_over(ps.slots, ps.idle, ps.delay, ps.delay_auto, ps.four_score, rom, name, region, ps.state, ps.resume);
+        self.hand_over(ps.slots, ps.idle, ps.delay, ps.delay_auto, ps.four_score, rom, name, region, ps.state, ps.resume, ps.countdown);
     }
 
     fn name_of(&self, id: PeerId) -> String {
@@ -2094,6 +2120,7 @@ impl Worker {
         region: Region,
         state: Option<Vec<u8>>,
         resume: Option<ResumeInfo>,
+        countdown: bool,
     ) {
         let (Some(me), Some(mut mesh)) = (self.me, self.mesh.take()) else { return };
         mesh.set_players(&slots);
@@ -2131,6 +2158,7 @@ impl Worker {
             state,
             resume,
             saves: self.saves,
+            countdown,
         };
         let _ = self.game_tx.send(game);
         self.stage = Stage::Starting;
@@ -2139,7 +2167,7 @@ impl Worker {
     /// Back from the game: the mesh is this room's again and everyone still here keeps the
     /// seat it played on. `gone` are the devices that left during the game. The host continues
     /// from `resume` (the game's state) and calls the other players back with `regroup`.
-    fn regroup(&mut self, link: Link, gone: Vec<PeerId>, resume: Option<Resume>) {
+    fn regroup(&mut self, link: Link, gone: Vec<PeerId>, resume: Option<Resume>, countdown: bool) {
         if self.mesh.is_some() {
             return;
         }
@@ -2163,6 +2191,7 @@ impl Worker {
         }
         self.mesh = Some(mesh);
         self.regrouped = true;
+        self.countdown = countdown;
         self.stage = Stage::Lobby;
         self.error = None;
         self.pending_start = None;

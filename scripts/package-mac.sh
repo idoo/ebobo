@@ -26,6 +26,7 @@ done
 app=dist/ebobo.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 tdir="${CARGO_TARGET_DIR:-target}"
 lipo -create -output "$app/Contents/MacOS/ebobo" \
     "$tdir/aarch64-apple-darwin/release/ebobo" \

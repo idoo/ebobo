@@ -932,7 +932,7 @@ fn start_overtakes_players_and_regroup_does_not_replay_old_ready() {
     g.game_tx = tx;
     g.send_ctrl(host, json!({"t":"ready","links":[0]}));
     deliver_ctrl(&mut g, host, 8, json!({"t":"start","game":0,"slots":[1,0,0],"idle":[1]}));
-    g.regroup(rx.try_recv().unwrap().link, vec![], None);
+    g.regroup(rx.try_recv().unwrap().link, vec![], None, false);
     deliver_ctrl(&mut g, host, 7, json!({"t":"players","game":0,"list":[],"order":[0,1]}));
     assert_eq!(g.order, [PeerId(1), EMPTY_SEAT, host]);
     assert!(g.regrouped);
@@ -949,7 +949,7 @@ fn regroup_keeps_seats_and_waits_for_ready() {
     // The game was started (a bare worker has no mesh, as a lobby whose game holds it).
     h.launch(None);
     let resume = Resume { kind: ResumeKind::Last, saved_at: 9, state: noise(500, 2) };
-    h.regroup(loopback_link(), vec![PeerId(1)], Some(resume));
+    h.regroup(loopback_link(), vec![PeerId(1)], Some(resume), false);
     assert_eq!(h.order, [PeerId(0), E, PeerId(2)]);
     assert!(h.snapshot().regrouped && h.stage == Stage::Lobby);
     assert!(!h.peers.contains_key(&PeerId(1)), "the gone guest is forgotten");
@@ -971,7 +971,7 @@ fn regroup_keeps_seats_and_waits_for_ready() {
 fn regrouped_newcomer_takes_empty_seat_and_leaving_keeps_gaps() {
     let mut h = host_worker(&[1, 2]);
     h.launch(None);
-    h.regroup(loopback_link(), vec![PeerId(1)], None);
+    h.regroup(loopback_link(), vec![PeerId(1)], None, false);
     h.on_event(MeshEvent::RouteUp { id: PeerId(3), kind: RouteKind::Direct });
     assert_eq!(h.order, [PeerId(0), PeerId(3), PeerId(2)]);
     h.peer_left(PeerId(2));
@@ -996,7 +996,7 @@ fn regroup_tells_a_silent_player_from_one_who_came_back() {
     h.launch(None);
     let mut silent = link();
     silent.forget(PeerId(1));
-    h.regroup(silent, vec![PeerId(1)], None);
+    h.regroup(silent, vec![PeerId(1)], None, false);
     assert_eq!(h.order, [PeerId(0), E, PeerId(2)]);
     assert!(!h.peers.contains_key(&PeerId(1)));
     h.on_ctrl(PeerId(2), &json!({"t": "ready", "links": [0]}));
@@ -1004,10 +1004,46 @@ fn regroup_tells_a_silent_player_from_one_who_came_back() {
 
     let mut h = host_worker(&[1, 2]);
     h.launch(None);
-    h.regroup(link(), vec![PeerId(1)], None);
+    h.regroup(link(), vec![PeerId(1)], None, false);
     assert_eq!(h.order, [PeerId(0), PeerId(1), PeerId(2)]);
     assert!(!h.peers[&PeerId(1)].ready, "it joins like any guest: ROM check, then ready");
     assert!(!h.can_start());
+}
+
+/// Regression: `players` isn't authoritative, and older peers that don't
+/// understand a count-in must never start on a different simulation frame.
+#[test]
+fn reconnect_countdown_requires_every_device_and_reaches_the_start() {
+    for supported in [false, true] {
+        let mut h = host_worker(&[1, 2]);
+        h.mesh = Some(loopback_link().into_mesh());
+        let state = noise(512, 3);
+        h.regrouped = true;
+        h.countdown = true;
+        h.resume = Some(Resume { kind: ResumeKind::Last, saved_at: 4, state: state.clone() });
+        h.on_ctrl(PeerId(1), &json!({"t":"ready","links":[0,2],"countdown":true}));
+        if supported {
+            h.on_ctrl(PeerId(2), &json!({"t":"ready","links":[0,1],"countdown":true}));
+        }
+        h.start_game();
+        let offer = h.offer.as_ref().unwrap();
+        let mut g = guest_worker();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        g.mesh = Some(Link::udp(udp, PeerId(1), &[]).into_mesh());
+        let (tx, rx) = mpsc::channel();
+        g.game_tx = tx;
+        g.on_packet(PeerId(0), &chunk_packet(offer.id, &state, offer.crc, 0));
+        let ack = full_ack(&h);
+        h.on_packet(PeerId(1), &ack);
+        h.on_packet(PeerId(2), &ack);
+        h.drive_offer(Instant::now());
+        assert_eq!(h.pending_start.as_ref().unwrap().countdown, supported);
+        let sent = &h.peers[&PeerId(1)].ctrl.unacked.values().last().unwrap().packet;
+        g.on_packet(PeerId(0), sent);
+        let game = rx.try_recv().unwrap();
+        assert_eq!(game.countdown, supported);
+        assert_eq!(game.state.as_deref(), Some(state.as_slice()));
+    }
 }
 
 /// Two real lobbies play, come back to the room on the game's routes and start again from the
@@ -1052,6 +1088,7 @@ fn lobby_direct_regroup_continues_from_state() {
     wait_startable(&host, &guest, true);
     host.start_game();
     for g in take_all(&mut [&mut host, &mut guest], 15) {
+        assert!(!g.countdown, "an ordinary regroup must not delay play");
         assert!(g.state.as_deref() == Some(&state[..]), "state differs from the host's");
     }
     host.leave();

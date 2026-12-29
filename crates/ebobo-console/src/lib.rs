@@ -411,6 +411,24 @@ impl Console {
         }
     }
 
+    /// Read a contiguous RetroAchievements range without clocking the machine.
+    /// A short read ends at the first unmapped byte. NES addresses use the CPU
+    /// bus; MD work RAM uses little-endian words, then cartridge RAM in bus order.
+    pub fn read_achievement_memory(&self, address: u32, buffer: &mut [u8]) -> usize {
+        for (i, dst) in buffer.iter_mut().enumerate() {
+            let addr = address + i as u32;
+            let byte = match self {
+                Console::Nes(nes) if addr < 0x10000 => nes.peek_mapped(addr as u16),
+                Console::Md(md) if addr < 0x10000 => Some(md.ram()[addr as usize ^ 1]),
+                Console::Md(md) if addr < 0x20000 => md.peek_cart_ram(addr as u16),
+                _ => None,
+            };
+            let Some(byte) = byte else { return i };
+            *dst = byte;
+        }
+        buffer.len()
+    }
+
     /// Battery-backed RAM, if the cartridge has it.
     pub fn battery_ram(&self) -> Option<&[u8]> {
         match self {
@@ -444,6 +462,15 @@ impl Console {
         }
     }
 
+    /// Decode a portable save for the expected game before replacing any local files.
+    /// The cartridge-specific memory map is checked again on load with the actual ROM.
+    pub fn validate_state(system: System, crc32: u32, bytes: &[u8]) -> Result<(), StateError> {
+        match system {
+            System::Nes => nes::Nes::validate_state(bytes, crc32).map_err(StateError::from),
+            System::MegaDrive => md::Md::validate_state(bytes, crc32).map_err(StateError::from),
+        }
+    }
+
     /// Loads a [`Console::save_state`] blob. On any error the running machine is left
     /// unchanged.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
@@ -451,5 +478,58 @@ impl Console {
             Console::Nes(nes) => nes.load_state(bytes).map_err(StateError::from),
             Console::Md(md) => md.load_state(bytes).map_err(StateError::from),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn achievement_memory_nes_mirrors_mapper_and_read_limits() {
+        let mut rom = vec![0; 16 + 0x4000];
+        rom[..7].copy_from_slice(b"NES\x1a\x01\x00\x02");
+        rom[16] = 0xD8;
+        rom[16 + 0x3FFF] = 0xCA;
+        let mut console = Console::new(&rom, None).unwrap();
+        let nes = console.as_nes_mut().unwrap();
+        nes.poke_ram(0x07FF, 0x17);
+        nes.poke_ram(0, 0x29);
+        console.load_battery_ram(&[0xBC]);
+        let hash = console.state_hash();
+        let mut out = [0; 2];
+        assert_eq!(console.read_achievement_memory(0x17FF, &mut out), 2);
+        assert_eq!(out, [0x17, 0x29]);
+        assert_eq!(console.read_achievement_memory(0x6000, &mut out), 2);
+        assert_eq!(out[0], 0xBC);
+        assert_eq!(console.read_achievement_memory(0xBFFF, &mut out), 2);
+        assert_eq!(out, [0xCA, 0xD8]);
+        assert_eq!(console.read_achievement_memory(0xFFFF, &mut out), 1);
+        assert_eq!(out, [0xCA, 0xD8]);
+        assert_eq!(console.read_achievement_memory(0x4016, &mut out), 2);
+        assert_eq!(console.read_achievement_memory(0x4018, &mut out), 0);
+        assert_eq!(console.read_achievement_memory(u32::MAX, &mut out), 0);
+        assert_eq!(hash, console.state_hash());
+    }
+
+    #[test]
+    fn achievement_memory_md_word_order_and_odd_sram_lane() {
+        let mut rom = vec![0; 0x400];
+        rom[..8].copy_from_slice(&[0x00, 0xFF, 0xFE, 0x00, 0, 0, 2, 0]);
+        rom[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        rom[0x1B0..0x1BC].copy_from_slice(b"RA\xF8\x20\x00\x20\x00\x01\x00\x20\x00\x07");
+        // MOVE.L #$12345678,($00FFFFFC).L; BRA.S *
+        rom[0x200..0x20C].copy_from_slice(&[0x23, 0xFC, 0x12, 0x34, 0x56, 0x78, 0, 0xFF, 0xFF, 0xFC, 0x60, 0xFE]);
+        let mut console = Console::new(&rom, None).unwrap();
+        console.load_battery_ram(&[0xAB, 0xCD, 0xEF, 0x12]);
+        console.run_frame([0; 4]);
+        let hash = console.state_hash();
+        let mut out = [0; 8];
+        assert_eq!(console.read_achievement_memory(0xFFFC, &mut out), 8);
+        assert_eq!(out, [0x34, 0x12, 0x78, 0x56, 0xFF, 0xAB, 0xFF, 0xCD]);
+        assert_eq!(console.read_achievement_memory(0x10005, &mut out), 3);
+        assert_eq!(&out[..3], &[0xEF, 0xFF, 0x12]);
+        assert_eq!(console.read_achievement_memory(0x20000, &mut out), 0);
+        assert_eq!(hash, console.state_hash());
     }
 }

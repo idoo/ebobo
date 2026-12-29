@@ -9,11 +9,13 @@ pub const DEFAULT_SERVER: &str = "https://ebobo-signal.mc-se.workers.dev";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// A folder already synced by the user's provider; absent until explicitly selected.
+    pub cloud_dir: Option<PathBuf>,
     /// Shown to other players (≤ 16 chars).
     pub nickname: String,
     /// Signaling server base URL.
     pub server: String,
-    /// Extra ROM folders on top of `library::default_dirs()`.
+    /// Folders added in the library, in addition to the automatically scanned locations.
     pub rom_dirs: Vec<PathBuf>,
     pub fullscreen: bool,
     /// Window scale in windowed mode (1-6).
@@ -30,7 +32,7 @@ pub struct Config {
     pub direct_port: u16,
     /// Last address typed in "join by IP".
     pub last_join_addr: String,
-    /// "ru" or "en"; `None` = system language.
+    /// Language code from `Lang::code`; `None` = system language.
     pub lang: Option<String>,
     /// 0.0-1.0.
     pub volume: f32,
@@ -92,6 +94,7 @@ pub enum ScreenMode {
 impl Default for Config {
     fn default() -> Config {
         Config {
+            cloud_dir: None,
             nickname: default_nickname(),
             server: DEFAULT_SERVER.to_string(),
             rom_dirs: Vec::new(),
@@ -158,7 +161,7 @@ pub fn data_dir() -> PathBuf {
     project_dirs().map(|d| d.data_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Battery saves (`<rom stem>.sav`).
+/// Battery saves (`<system>.<crc32 hex>.sav`).
 pub fn saves_dir() -> PathBuf {
     data_dir().join("saves")
 }

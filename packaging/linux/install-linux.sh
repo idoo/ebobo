@@ -14,9 +14,9 @@ mkdir -p "$dest" "$apps" "$HOME/ROMs"
 stage="$(mktemp -d "$dest/.install.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 install -m 755 "$here/ebobo" "$here/uninstall.sh" "$stage/"
-install -m 644 "$here/ebobo.png" "$stage/"
+install -m 644 "$here/ebobo.png" "$here/LICENSE" "$stage/"
 version="$("$stage/ebobo" --version)"
-mv -f "$stage/ebobo" "$stage/ebobo.png" "$stage/uninstall.sh" "$dest/"
+mv -f "$stage/ebobo" "$stage/ebobo.png" "$stage/uninstall.sh" "$stage/LICENSE" "$dest/"
 
 # Exec has two escaping layers (desktop string, then quoted argument) and field codes.
 icon="$(printf '%s' "$dest/ebobo.png" | sed 's/\\/\\\\/g')"

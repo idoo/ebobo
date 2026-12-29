@@ -875,6 +875,68 @@ fn direct_pair() -> (NetSession, NetSession) {
     (sa, sb)
 }
 
+/// Real loopback GGRS, no downloaded ROM: three seconds of network frames
+/// must neither run the console nor queue button presses for the first frame.
+#[test]
+fn session_reconnect_countdown_keeps_the_same_state() {
+    let mut rom = vec![0; 16 + 16384];
+    rom[..5].copy_from_slice(b"NES\x1a\x01");
+    rom[16..19].copy_from_slice(&[0x4c, 0, 0x80]);
+    rom[16 + 0x3ffd] = 0x80;
+    for fps in [50, 60] {
+        let (a, b) = direct_pair();
+        let mut peers = [a, b].map(|s| {
+            let mut s = NetSession::new(s.into_link(), &[PeerId(0), PeerId(1)], 2, false, fps, None, SavePolicy::Off).unwrap();
+            s.start_countdown();
+            (s, Console::new(&rom, None).unwrap())
+        });
+        let mut reference = Console::new(&rom, None).unwrap();
+        let frozen = reference.state_hash();
+        reference.run_frame([0; 4]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut played = [false; 2];
+        while !played.iter().all(|&done| done) {
+            assert!(Instant::now() < deadline, "count-in stalled");
+            for (i, (s, console)) in peers.iter_mut().enumerate() {
+                s.poll();
+                if played[i] {
+                    continue;
+                }
+                let frame = s.ggrs.current_frame() as usize;
+                if frame < 3 * fps {
+                    assert_eq!(s.countdown(), Some((3 - frame / fps) as u8));
+                    assert!(!s.advance(console, &[0xff]).unwrap().advanced);
+                } else {
+                    assert_eq!(s.countdown(), None);
+                    played[i] = s.advance(console, &[0]).unwrap().advanced;
+                    if played[i] {
+                        assert_eq!(s.input_log[frame], [0; 4]);
+                    }
+                }
+                assert!(!s.events().iter().any(|e| matches!(e, NetEvent::Desync { .. } | NetEvent::Disconnected { .. })));
+            }
+        }
+        for (_, console) in peers {
+            assert_ne!(console.state_hash(), frozen);
+            assert_eq!(console.state_hash(), reference.state_hash());
+        }
+    }
+}
+
+#[test]
+fn session_countdown_cancelled_by_a_second_departure() {
+    let (mut host, guest) = direct_pair();
+    host.start_countdown();
+    guest.leave();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while host.countdown().is_some() {
+        host.poll();
+        let _ = host.events();
+        assert!(Instant::now() < deadline, "stranded in count-in without a guest");
+    }
+    assert!(host.is_running(), "the host can resume before the initial handshake finishes");
+}
+
 /// Drives both until running and `frames` frames advanced on each.
 fn warm_up(sa: &mut NetSession, sb: &mut NetSession, na: &mut Console, nb: &mut Console, frames: u32) {
     let (mut fa, mut fb) = (0, 0);
