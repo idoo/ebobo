@@ -41,7 +41,14 @@ scripts/fetch-test-roms.sh && scripts/fetch-md-test-roms.sh && cargo test
 
 Both cores are written from scratch. The Mega Drive one is new and has been checked on free homebrew and demos only, so open an issue if a game misbehaves.
 
-Rooms go through a small Cloudflare Worker in `worker/`. ebobo uses mine by default. To run your own on the free Cloudflare plan, install Node.js and run `scripts/deploy-server.sh`, then enter the URL it prints in Settings > Advanced > Server.
+For game mods, give your coding agent the [ROM modding skill](.agents/skills/modding-ebobo-games/SKILL.md) and your own ROM. Keep the mod in a separate project.
+
+## Run your own room server
+
+- **Over the internet:** [Deploy to your Cloudflare account](https://deploy.workers.cloudflare.com/?url=https://github.com/idoo/ebobo/tree/main/worker) or run `scripts/deploy-server.sh` with Node.js. Share the resulting `https://…workers.dev` address.
+- **On a trusted LAN or VPN:** with Node.js 24 and Bash, run `bash scripts/serve-room.sh 192.168.1.42` using your computer's LAN or VPN address. Without an address it lists choices and listens on localhost only. Keep the terminal open. This server uses plain HTTP without sign-in. Don't expose it to the public internet.
+
+Everyone sets the same URL (including `http://` or `https://` and any port) in **Settings > Advanced > Server** before creating or joining a room. For one session use `ebobo --server URL`. This replaces the default room server and its relay. Room codes only work on the server that issued them. Anyone who can reach the server can create rooms.
 
 ## License
 
