@@ -19,7 +19,7 @@ fn free_port() -> u16 {
 
 fn cfg(nick: &str, mode: LobbyMode, lookup: Box<dyn Fn(u32) -> Option<Vec<u8>> + Send>) -> LobbyConfig {
     LobbyConfig {
-        server: LIVE_SERVER.into(),
+        server: std::env::var("EBOBO_TEST_SERVER").unwrap_or_else(|_| LIVE_SERVER.into()),
         nickname: nick.into(),
         mode,
         force_relay: false,
@@ -341,9 +341,6 @@ fn live_resume() -> Resume {
 fn lobby_live_regroup_transfer_host() {
     let room = |nick, mode| {
         let mut c = cfg(nick, mode, Box::new(|_| None));
-        if let Ok(server) = std::env::var("EBOBO_TEST_SERVER") {
-            c.server = server;
-        }
         c.force_relay = true;
         Lobby::start(c)
     };
@@ -903,6 +900,43 @@ fn settle_moves_only_newcomers() {
 /// A link the game gives back: loopback UDP, no peer routes.
 fn loopback_link() -> Link {
     Link::udp(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), PeerId(0), &[])
+}
+
+fn deliver_ctrl(w: &mut Worker, from: PeerId, seq: u32, msg: Value) {
+    w.on_packet(from, &Packet::Ctrl { seq, json: msg.to_string().as_bytes() }.to_vec());
+}
+
+#[test]
+fn reordered_guest_snapshots_cannot_stall_start_or_reclaim_seats() {
+    let mut h = host_worker(&[1, 2]);
+    let guest = PeerId(1);
+    deliver_ctrl(&mut h, guest, 6, json!({"t":"ready","links":[0,2]}));
+    deliver_ctrl(&mut h, guest, 2, json!({"t":"ready","links":[0]}));
+    assert!(h.can_start(), "the latest link set still covers both peers");
+    let report = |have| json!({"t":"rom","proto":PROTOCOL_VERSION,"ver":local_version("T"),"have":have});
+    deliver_ctrl(&mut h, guest, 5, report(true));
+    deliver_ctrl(&mut h, guest, 1, report(false));
+    assert_eq!(h.peers[&guest].rom, RomState::Have);
+    deliver_ctrl(&mut h, guest, 4, seats_msg(1));
+    deliver_ctrl(&mut h, guest, 3, seats_msg(2));
+    assert_eq!(h.order, [PeerId(0), guest, PeerId(2)]);
+}
+
+#[test]
+fn start_overtakes_players_and_regroup_does_not_replay_old_ready() {
+    let mut g = guest_worker();
+    let host = PeerId(0);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    g.mesh = Some(Link::udp(udp, PeerId(1), &[]).into_mesh());
+    let (tx, rx) = mpsc::channel();
+    g.game_tx = tx;
+    g.send_ctrl(host, json!({"t":"ready","links":[0]}));
+    deliver_ctrl(&mut g, host, 8, json!({"t":"start","game":0,"slots":[1,0,0],"idle":[1]}));
+    g.regroup(rx.try_recv().unwrap().link, vec![], None);
+    deliver_ctrl(&mut g, host, 7, json!({"t":"players","game":0,"list":[],"order":[0,1]}));
+    assert_eq!(g.order, [PeerId(1), EMPTY_SEAT, host]);
+    assert!(g.regrouped);
+    assert!(g.peers[&host].ctrl.unacked.is_empty(), "old ready must not count for the next round");
 }
 
 /// Back from a game a guest left: the others keep their controllers, the room waits for the

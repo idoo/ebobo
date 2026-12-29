@@ -571,6 +571,10 @@ struct Ctrl {
     next_seq: u32,
     unacked: BTreeMap<u32, Pending>,
     seen: HashSet<u32>,
+    // Independent snapshots: a later ping or ready must not suppress a missing ROM report.
+    ready_seq: u32,
+    rom_seq: u32,
+    seats_seq: u32,
     /// Control-message RTT (first transmissions only, Karn's rule); feeds the auto input delay.
     rtt: RttEstimator,
 }
@@ -620,7 +624,15 @@ impl Peer {
         Peer {
             name: String::new(),
             route: None,
-            ctrl: Ctrl { next_seq: 1, unacked: BTreeMap::new(), seen: HashSet::new(), rtt: RttEstimator::default() },
+            ctrl: Ctrl {
+                next_seq: 1,
+                unacked: BTreeMap::new(),
+                seen: HashSet::new(),
+                ready_seq: 0,
+                rom_seq: 0,
+                seats_seq: 0,
+                rtt: RttEstimator::default(),
+            },
             rom: RomState::Unknown,
             ready: false,
             links: Vec::new(),
@@ -1367,11 +1379,23 @@ impl Worker {
                     return;
                 }
                 if let Ok(v) = parsed {
-                    if !self.is_host && from == self.host_id && v["t"] == "players" {
-                        if seq <= self.players_seq {
+                    // ACK even obsolete snapshots, but never let a retry roll back a newer
+                    // link set, ROM result or seat request. Guests resend ready only on change.
+                    let latest = match v["t"].as_str() {
+                        Some("ready") => Some(&mut peer.ctrl.ready_seq),
+                        Some("rom") => Some(&mut peer.ctrl.rom_seq),
+                        Some("seats") => Some(&mut peer.ctrl.seats_seq),
+                        Some("players") if !self.is_host => Some(&mut self.players_seq),
+                        _ => None,
+                    };
+                    if let Some(last) = latest {
+                        if seq <= *last {
                             return;
                         }
-                        self.players_seq = seq;
+                        *last = seq;
+                    }
+                    if !self.is_host && v["t"] == "start" && v["game"].as_u64() == Some(u64::from(self.game_id)) {
+                        self.players_seq = self.players_seq.max(seq);
                     }
                     self.on_ctrl(from, &v);
                 }
@@ -1783,7 +1807,11 @@ impl Worker {
         }
         if self.is_host {
             self.drive_rom_transfers(now);
-            self.broadcast_players();
+            // Start is the final snapshot of this round. A later players retry could
+            // otherwise overwrite the next lobby while the guest is regrouping.
+            if self.pending_start.is_none() {
+                self.broadcast_players();
+            }
             self.drive_offer(now);
             self.check_start(now);
         } else if self.rom.is_some() && self.stage == Stage::Lobby {
@@ -2069,6 +2097,23 @@ impl Worker {
     ) {
         let (Some(me), Some(mut mesh)) = (self.me, self.mesh.take()) else { return };
         mesh.set_players(&slots);
+        // Start is authoritative even when the last players snapshot was lost. Regroup
+        // must preserve the controllers actually played, including unoccupied seats.
+        if !self.is_host {
+            self.order.clone_from(&slots);
+            for &seat in &idle {
+                if let Some(id) = self.order.get_mut(seat) {
+                    *id = EMPTY_SEAT;
+                }
+            }
+        }
+        // The game does not ACK lobby traffic. Do not retry the previous round's ready,
+        // start or regroup after returning; keep outstanding welcomes for late joiners.
+        for (id, peer) in &mut self.peers {
+            if slots.contains(id) {
+                peer.ctrl.unacked.clear();
+            }
+        }
         let names = self.slot_names(&slots, &idle);
         let game = GameStart {
             link: mesh.into_link(),

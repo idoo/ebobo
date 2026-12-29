@@ -110,6 +110,8 @@ pub(crate) struct Transport {
     by_addr: HashMap<SocketAddr, PeerId>,
     relay: Option<RelayHandle>,
     buf: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) drop_incoming_udp: bool,
 }
 
 impl Transport {
@@ -123,6 +125,8 @@ impl Transport {
             by_addr: HashMap::new(),
             relay,
             buf: vec![0; 1500],
+            #[cfg(test)]
+            drop_incoming_udp: false,
         }
     }
 
@@ -209,6 +213,8 @@ impl Transport {
         // Bounded: transient errors (ICMP-induced ECONNRESET etc.) are skipped.
         for _ in 0..64 {
             match recv_udp_from(&self.udp, &mut self.buf) {
+                #[cfg(test)]
+                Ok(_) if self.drop_incoming_udp => continue,
                 Ok((n, from)) => return Some((Source::Udp(from), self.buf[..n].to_vec())),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => continue,

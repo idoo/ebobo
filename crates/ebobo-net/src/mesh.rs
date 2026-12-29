@@ -2,7 +2,7 @@
 //! decisions, relay fallback, direct-IP mode (`docs/PROTOCOL.md` sections 1-2). Owner: mesh
 //! slice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -71,12 +71,12 @@ const PUNCH_EVERY: Duration = Duration::from_millis(50);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(1);
 /// Lobby (1 Hz keepalives): a direct route silent this long gets punched again...
 const ROUTE_REPUNCH_AFTER: Duration = Duration::from_secs(3);
-/// ...and silent this long moves to the relay (decided by the lower id, sent as `route`).
+/// ...and silent this long moves to the relay (either receiver can report a dead path).
 const ROUTE_DEAD_AFTER: Duration = Duration::from_secs(5);
 /// In game (GGRS ~60 packets/s): a direct route silent this long is re-punched and every
 /// packet to that peer is mirrored over the relay until the direct address is heard again.
 const GAME_MIRROR_AFTER: Duration = Duration::from_secs(1);
-/// In game: a direct route silent this long moves to the relay (lower id decides, `route`).
+/// In game: a direct route silent this long moves to the relay even on one-way loss.
 const GAME_RELAY_AFTER: Duration = Duration::from_secs(3);
 /// A decided direct peer that punches from a new address with its token roams there once
 /// its current address has been silent this long (late pairing punches never flap a route).
@@ -103,6 +103,8 @@ const WS_REJOIN_WINDOW: Duration = Duration::from_secs(60);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Signaling text queued while reconnecting; relay binary frames are dropped instead.
 const WS_QUEUE_MAX: usize = 256;
+const WS_SEND_BATCH: usize = 32;
+const WS_STABLE_AFTER: Duration = Duration::from_secs(5);
 const RELAY_AFTER: Duration = Duration::from_millis(3000);
 const RELAY_AFTER_SYMMETRIC: Duration = Duration::from_millis(1500);
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,8 +130,12 @@ struct PeerState {
     punch_started: Option<Instant>,
     last_punch: Option<Instant>,
     decided: bool,
-    /// Last packet seen on the decided direct route (route health).
+    /// Last non-probe packet seen on the decided direct route (route health).
     last_rx: Option<Instant>,
+    /// Re-punches signal that our outbound path may be broken despite healthy inbound UDP.
+    peer_repunch: Option<Instant>,
+    /// Limit address changes without extending the deadline for real traffic.
+    last_roam: Option<Instant>,
     /// When the current direct route was adopted (backoff reset after `RETURN_STABLE_AFTER`).
     direct_since: Option<Instant>,
     /// In game: the pair fell back from a direct route to the relay at this time, so it probes
@@ -162,6 +168,8 @@ impl PeerState {
             last_punch: None,
             decided: false,
             last_rx: None,
+            peer_repunch: None,
+            last_roam: None,
             direct_since: None,
             fell_back_at: None,
             fallbacks: 0,
@@ -362,15 +370,18 @@ impl Mesh {
         }
     }
 
-    /// In game, the peer's direct route has been silent ≥ `GAME_MIRROR_AFTER`, or it was just
-    /// re-adopted from the relay and the peer has not been heard on it yet.
+    /// Mirror while either end detects silence, or while returning from the relay.
     fn mirroring(&self, peer: PeerId) -> bool {
         self.in_game
             && matches!(self.routes.get(&peer), Some(Route::Udp(_)))
             && self
                 .peers
                 .get(&peer)
-                .is_some_and(|st| st.returning || st.last_rx.is_some_and(|t| t.elapsed() >= GAME_MIRROR_AFTER))
+                .is_some_and(|st| {
+                    st.returning
+                        || st.last_rx.is_some_and(|t| t.elapsed() >= GAME_MIRROR_AFTER)
+                        || st.peer_repunch.is_some_and(|t| t.elapsed() < GAME_MIRROR_AFTER)
+                })
     }
 
     pub(crate) fn me(&self) -> PeerId {
@@ -588,7 +599,7 @@ impl Mesh {
                 let route = match v.get("mode").and_then(Value::as_str) {
                     Some("direct") => {
                         let given = v.get("addr").and_then(Value::as_str).and_then(|s| s.parse().ok()).map(transport::unmap);
-                        match st.seen_from.or(st.confirmed).or(given) {
+                        match st.confirmed.or(st.seen_from).or(given) {
                             Some(a) => Route::Udp(a),
                             None => return,
                         }
@@ -664,6 +675,7 @@ impl Mesh {
         st.direct_since = Some(now);
         st.fell_back_at = None;
         st.returning = true;
+        st.peer_repunch = None;
         st.probe_seen = None;
         st.probe_ack_from = None;
         st.probe_acks.clear();
@@ -745,6 +757,9 @@ impl Mesh {
                         continue;
                     }
                     st.probe_acks.retain(|&t| now - t <= RETURN_WINDOW);
+                    if st.probe_acks.is_empty() {
+                        st.probe_ack_from = None;
+                    }
                     if me < peer && st.probe_acks.len() >= RETURN_ACKS {
                         if let Some(addr) = st.probe_ack_from {
                             returns.push((peer, addr));
@@ -769,7 +784,9 @@ impl Mesh {
                 // Route health: a silent direct route is punched again, then given up.
                 let Some(&Route::Udp(addr)) = self.routes.get(&peer) else { continue };
                 let silent = st.last_rx.map_or(Duration::ZERO, |t| now - t);
-                if silent >= dead_after && me < peer {
+                // Only the receiver can detect one-way loss. Either end can downgrade;
+                // the lower id still owns the initial decision and every upgrade.
+                if silent >= dead_after {
                     dead.push(peer);
                 } else if silent >= repunch_after && st.last_punch.is_none_or(|t| now - t >= PUNCH_EVERY) {
                     st.last_punch = Some(now);
@@ -833,17 +850,18 @@ impl Mesh {
 
     fn poll_packets(&mut self) {
         while let Some((src, data)) = self.transport.recv_raw() {
-            if let Some(p) = self.routed_source(src).filter(|_| matches!(src, Source::Udp(_))) {
-                let probe = matches!(Packet::parse(&data), Some(Packet::Punch { .. } | Packet::PunchAck { .. }));
-                if let Some(st) = self.peers.get_mut(&p) {
-                    st.last_rx = Some(Instant::now());
-                    // Only a peer that has switched sends us non-punch packets on the direct route.
-                    if !probe {
+            let packet = Packet::parse(&data);
+            // Probe replies can keep arriving even when the peer is still sending game
+            // traffic exclusively over the relay (e.g. it missed the route announcement).
+            if let Source::Udp(addr) = src {
+                if !matches!(&packet, None | Some(Packet::Punch { .. } | Packet::PunchAck { .. })) {
+                    if let Some(st) = self.transport.peer_at(addr).and_then(|p| self.peers.get_mut(&p)) {
+                        st.last_rx = Some(Instant::now());
                         st.returning = false;
                     }
                 }
             }
-            match Packet::parse(&data) {
+            match packet {
                 Some(Packet::Punch { token, from, to }) => self.on_punch(src, token, PeerId(from), PeerId(to)),
                 Some(Packet::PunchAck { token, from, to }) => {
                     self.on_punch_ack(src, token, PeerId(from), PeerId(to))
@@ -889,10 +907,10 @@ impl Mesh {
     fn roam(&mut self, peer: PeerId, addr: SocketAddr) {
         let Some(&Route::Udp(old)) = self.routes.get(&peer) else { return };
         let Some(st) = self.peers.get_mut(&peer) else { return };
-        if old == addr || !st.decided || st.last_rx.is_some_and(|t| t.elapsed() < ROAM_AFTER) {
+        if old == addr || !st.decided || st.last_rx.max(st.last_roam).is_some_and(|t| t.elapsed() < ROAM_AFTER) {
             return;
         }
-        st.last_rx = Some(Instant::now());
+        st.last_roam = Some(Instant::now());
         self.transport.set_route(peer, Route::Udp(addr));
         self.routes.insert(peer, Route::Udp(addr));
         self.events.push(MeshEvent::RouteChanged { id: peer, kind: RouteKind::Direct });
@@ -928,6 +946,9 @@ impl Mesh {
                     return;
                 }
                 st.seen_from.get_or_insert(addr);
+                if self.in_game && matches!(self.routes.get(&from), Some(Route::Udp(_))) {
+                    st.peer_repunch = Some(Instant::now());
+                }
                 if probing && st.fell_back_at.is_some() {
                     st.probe_seen = Some(addr);
                 }
@@ -964,6 +985,12 @@ impl Mesh {
                 let now = Instant::now();
                 if probing && st.fell_back_at.is_some_and(|t| now - t >= return_wait(st.fallbacks)) {
                     if st.probe_ack_from != Some(addr) {
+                        // Several candidates can answer every round (LAN, IPv6, loopback).
+                        // Keep counting the first responsive path rather than letting each
+                        // additional reply reset its streak. Release it after a missed round.
+                        if st.probe_acks.last().is_some_and(|&t| now - t < RETURN_PROBE_EVERY + RETURN_ACK_SPACING) {
+                            return;
+                        }
                         st.probe_ack_from = Some(addr);
                         st.probe_acks.clear();
                     }
@@ -1203,13 +1230,14 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-fn set_read_timeout(ws: &Ws, timeout: Duration) {
+fn set_ws_timeouts(ws: &Ws) {
     let tcp: &TcpStream = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => s,
         MaybeTlsStream::Rustls(s) => s.get_ref(),
         _ => return,
     };
-    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_read_timeout(Some(WS_READ_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(WS_CONNECT_TIMEOUT));
 }
 
 /// How one WebSocket connection ended.
@@ -1235,18 +1263,12 @@ fn ws_thread(
     close_tx: Sender<(u16, String)>,
 ) {
     let mut rejoin: Option<(u8, String)> = None;
-    let mut queued: Vec<String> = Vec::new();
+    let mut queued = VecDeque::new();
+    let mut retry = WsRetry::default();
     loop {
-        set_read_timeout(&ws, WS_READ_TIMEOUT);
-        let mut flush_ok = true;
-        for t in queued.drain(..) {
-            flush_ok &= ws.send(Message::text(t)).is_ok();
-        }
-        let end = if flush_ok {
-            ws_pump(&mut ws, &out_rx, &text_tx, &in_tx, &mut rejoin)
-        } else {
-            WsEnd::Dropped("send failed".into())
-        };
+        set_ws_timeouts(&ws);
+        let connected = Instant::now();
+        let end = ws_pump(&mut ws, &out_rx, &text_tx, &in_tx, &mut rejoin, &mut queued);
         let detail = match end {
             WsEnd::Closed => return,
             WsEnd::Fatal(code, reason) => {
@@ -1255,12 +1277,16 @@ fn ws_thread(
             }
             WsEnd::Dropped(detail) => detail,
         };
-        let Some((id, secret)) = rejoin.clone() else {
+        drop(ws);
+        let Some((id, secret)) = &rejoin else {
             let _ = close_tx.send((1006, detail));
             return;
         };
         let rejoin_url = format!("{url}&rejoin={id}&secret={secret}");
-        match ws_reconnect(&rejoin_url, &out_rx, &mut queued) {
+        if connected.elapsed() >= WS_STABLE_AFTER {
+            retry = WsRetry::default();
+        }
+        match ws_reconnect(&rejoin_url, &out_rx, &mut queued, &mut retry) {
             Ok(Some(new)) => ws = new,
             Ok(None) => return,
             Err(e) => {
@@ -1277,15 +1303,21 @@ fn ws_pump(
     text_tx: &Sender<String>,
     in_tx: &Sender<(PeerId, Vec<u8>)>,
     rejoin: &mut Option<(u8, String)>,
+    queued: &mut VecDeque<String>,
 ) -> WsEnd {
     let mut last_ping = Instant::now();
+    let mut last_rx = last_ping;
     let mut close_code: Option<(u16, String)> = None;
     let ended = |close_code: Option<(u16, String)>, detail: String| match close_code {
         Some((code, reason)) if (4000..5000).contains(&code) => WsEnd::Fatal(code, reason),
         _ => WsEnd::Dropped(detail),
     };
     loop {
-        match ws.read() {
+        let incoming = ws.read();
+        if incoming.is_ok() {
+            last_rx = Instant::now();
+        }
+        match incoming {
             Ok(Message::Text(t)) => {
                 let t = t.as_str();
                 if t != "pong" {
@@ -1315,8 +1347,11 @@ fn ws_pump(
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => return ended(close_code, e.to_string()),
         }
-        loop {
-            let res = match out_rx.try_recv() {
+        // Don't let a busy producer starve reads. Only pop a queued command when
+        // attempting it: a failed write must not discard the rest of the backlog.
+        for _ in 0..WS_SEND_BATCH {
+            let next = queued.pop_front().map_or_else(|| out_rx.try_recv(), |s| Ok(RelayOut::Text(s)));
+            let res = match next {
                 Ok(RelayOut::Text(s)) => ws.send(Message::text(s)),
                 Ok(RelayOut::Binary { to, packet }) => {
                     let mut frame = Vec::with_capacity(packet.len() + 1);
@@ -1349,51 +1384,89 @@ fn ws_pump(
                 Err(TryRecvError::Empty) => break,
             };
             if let Err(e) = res {
-                if !matches!(&e, tungstenite::Error::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)) {
-                    return ended(close_code, e.to_string());
-                }
+                return ended(close_code, e.to_string());
             }
+        }
+        if last_rx.elapsed() >= WS_PING_EVERY * 2 {
+            return ended(close_code, "no response to ping".into());
         }
         if last_ping.elapsed() >= WS_PING_EVERY {
             last_ping = Instant::now();
-            let _ = ws.send(Message::text("ping"));
+            if let Err(e) = ws.send(Message::text("ping")) {
+                return ended(close_code, e.to_string());
+            }
         }
     }
 }
 
-/// Reconnects after a drop. `Ok(None)` = the mesh asked to close meanwhile; `Err` = gave up
-/// (60 s passed or the server refused the rejoin: id expired or room gone).
-fn ws_reconnect(url: &str, out_rx: &Receiver<RelayOut>, queued: &mut Vec<String>) -> Result<Option<Ws>, String> {
-    let started = Instant::now();
-    let mut step = 0usize;
+/// A successful upgrade followed by another immediate drop is still the same outage.
+#[derive(Default)]
+struct WsRetry {
+    deadline: Option<Instant>,
+    step: usize,
+}
+
+impl WsRetry {
+    fn next(&mut self, now: Instant) -> (Instant, Instant) {
+        let deadline = *self.deadline.get_or_insert(now + WS_REJOIN_WINDOW);
+        let delay = Duration::from_millis(WS_BACKOFF_MS[self.step]);
+        self.step = (self.step + 1).min(WS_BACKOFF_MS.len() - 1);
+        ((now + delay).min(deadline), deadline)
+    }
+}
+
+/// While waiting, discard game frames but retain signaling in order. With no
+/// wake time, drain the packets produced during the blocking upgrade itself.
+fn ws_drain_gap(
+    out_rx: &Receiver<RelayOut>,
+    queued: &mut VecDeque<String>,
+    wake: Option<Instant>,
+    deadline: Instant,
+) -> Result<bool, String> {
     loop {
-        let delay = Duration::from_millis(WS_BACKOFF_MS[step.min(WS_BACKOFF_MS.len() - 1)]);
-        step += 1;
-        let wake = Instant::now() + delay;
-        while Instant::now() < wake {
-            // Keep draining: relay packets are dropped, signaling text waits for the new socket.
-            loop {
-                match out_rx.try_recv() {
-                    Ok(RelayOut::Text(t)) => {
-                        if queued.len() < WS_QUEUE_MAX {
-                            queued.push(t);
-                        }
-                    }
-                    Ok(RelayOut::Binary { .. }) => {}
-                    #[cfg(test)]
-                    Ok(RelayOut::Drop) => {}
-                    Ok(RelayOut::Close) | Err(TryRecvError::Disconnected) => return Ok(None),
-                    Err(TryRecvError::Empty) => break,
-                }
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if started.elapsed() >= WS_REJOIN_WINDOW {
+        let now = Instant::now();
+        if now >= deadline {
             return Err("gave up after 60 s".into());
         }
-        match ws_connect_once(url) {
-            Ok(ws) => return Ok(Some(ws)),
-            Err(tungstenite::Error::Http(resp)) if resp.status().is_client_error() => {
+        if wake.is_some_and(|t| now >= t) {
+            return Ok(true);
+        }
+        let wait = wake.map_or(Duration::ZERO, |t| t - now);
+        match out_rx.recv_timeout(wait) {
+            Ok(RelayOut::Text(t)) => {
+                if queued.len() == WS_QUEUE_MAX {
+                    return Err("signaling queue full".into());
+                }
+                queued.push_back(t);
+            }
+            Ok(RelayOut::Binary { .. }) => {}
+            #[cfg(test)]
+            Ok(RelayOut::Drop) => {}
+            Ok(RelayOut::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(true),
+        }
+    }
+}
+
+fn ws_reconnect(
+    url: &str,
+    out_rx: &Receiver<RelayOut>,
+    queued: &mut VecDeque<String>,
+    retry: &mut WsRetry,
+) -> Result<Option<Ws>, String> {
+    loop {
+        let (wake, deadline) = retry.next(Instant::now());
+        if !ws_drain_gap(out_rx, queued, Some(wake), deadline)? {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Err("gave up after 60 s".into());
+        }
+        match ws_connect_once(url, deadline) {
+            Ok(ws) => return Ok(ws_drain_gap(out_rx, queued, None, deadline)?.then_some(ws)),
+            Err(tungstenite::Error::Http(resp))
+                if resp.status().is_client_error() && !matches!(resp.status().as_u16(), 408 | 425 | 429) =>
+            {
                 return Err(format!("HTTP {}", resp.status().as_u16()));
             }
             Err(_) => {}
@@ -1402,7 +1475,7 @@ fn ws_reconnect(url: &str, out_rx: &Receiver<RelayOut>, queued: &mut Vec<String>
 }
 
 /// `tungstenite::connect` with a TCP connect timeout (a dead Wi-Fi must not hang a retry).
-fn ws_connect_once(url: &str) -> Result<Ws, tungstenite::Error> {
+fn ws_connect_once(url: &str, deadline: Instant) -> Result<Ws, tungstenite::Error> {
     let io = |m: String| tungstenite::Error::Io(std::io::Error::other(m));
     let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
         (true, r)
@@ -1417,12 +1490,22 @@ fn ws_connect_once(url: &str) -> Result<Ws, tungstenite::Error> {
     } else {
         format!("{authority}:{}", if tls { 443 } else { 80 })
     };
-    let addrs: Vec<SocketAddr> = host_port.to_socket_addrs().map_err(tungstenite::Error::Io)?.collect();
+    let addrs = host_port.to_socket_addrs().map_err(tungstenite::Error::Io)?;
+    let remaining = || {
+        let timeout = deadline.saturating_duration_since(Instant::now()).min(WS_CONNECT_TIMEOUT);
+        if timeout.is_zero() {
+            Err(io("rejoin deadline elapsed".into()))
+        } else {
+            Ok(timeout)
+        }
+    };
     let mut last = io(format!("{host_port}: no address"));
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, WS_CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, remaining()?) {
             Ok(tcp) => {
-                let _ = tcp.set_read_timeout(Some(WS_CONNECT_TIMEOUT));
+                let timeout = remaining()?;
+                tcp.set_read_timeout(Some(timeout))?;
+                tcp.set_write_timeout(Some(timeout))?;
                 let _ = tcp.set_nodelay(true);
                 return match tungstenite::client_tls(url, tcp) {
                     Ok((ws, _)) => Ok(ws),
@@ -1443,6 +1526,49 @@ mod tests {
     use std::net::UdpSocket;
 
     const SERVER: &str = "https://ebobo-signal.mc-se.workers.dev";
+
+    #[test]
+    fn ws_retry_flaps_share_one_deadline_and_capped_backoff() {
+        let start = Instant::now();
+        let mut retry = WsRetry::default();
+        let mut now = start;
+        for delay in [500, 1000, 2000, 4000, 4000] {
+            let (wake, deadline) = retry.next(now);
+            assert_eq!(deadline, start + WS_REJOIN_WINDOW);
+            assert_eq!(wake - now, Duration::from_millis(delay));
+            now = wake + Duration::from_millis(100);
+        }
+        let deadline = start + WS_REJOIN_WINDOW;
+        assert_eq!(retry.next(deadline - Duration::from_millis(10)), (deadline, deadline));
+    }
+
+    #[test]
+    fn ws_upgrade_discards_stale_frames_but_preserves_commands_and_close() {
+        let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + WS_REJOIN_WINDOW;
+        let mut queued = VecDeque::from([String::from("before")]);
+        for text in ["first", "second"] {
+            tx.send(RelayOut::Binary { to: PeerId(1), packet: vec![1] }).unwrap();
+            tx.send(RelayOut::Text(text.into())).unwrap();
+        }
+        assert!(ws_drain_gap(&rx, &mut queued, None, deadline).unwrap());
+        assert_eq!(queued, ["before", "first", "second"]);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        tx.send(RelayOut::Close).unwrap();
+        assert!(!ws_drain_gap(&rx, &mut queued, None, deadline).unwrap());
+    }
+
+    #[test]
+    fn ws_gap_never_silently_truncates_signaling() {
+        let (tx, rx) = mpsc::channel();
+        let mut queued = VecDeque::new();
+        for n in 0..=WS_QUEUE_MAX {
+            tx.send(RelayOut::Text(n.to_string())).unwrap();
+        }
+        assert!(ws_drain_gap(&rx, &mut queued, None, Instant::now() + WS_REJOIN_WINDOW).is_err());
+        assert_eq!(queued.len(), WS_QUEUE_MAX);
+        assert_eq!(queued.front().unwrap(), "0");
+    }
 
     struct Node {
         mesh: Mesh,
@@ -1577,7 +1703,11 @@ mod tests {
     /// drops UDP sent to its own LAN address from unsigned binaries, so same-machine punching
     /// needs 127.0.0.1 (real peers use the LAN/STUN candidates).
     fn open_live(role: MeshRole, force_relay: bool) -> Mesh {
-        let mut mesh = Mesh::open(cfg(role, force_relay)).expect("open");
+        let mut config = cfg(role, force_relay);
+        if let Ok(server) = std::env::var("EBOBO_TEST_SERVER") {
+            config.server = server;
+        }
+        let mut mesh = Mesh::open(config).expect("open");
         let port = mesh.my_cands.first().map(|a| a.port()).expect("candidates");
         mesh.my_cands.push(SocketAddr::from(([127, 0, 0, 1], port)));
         mesh
@@ -1682,24 +1812,15 @@ mod tests {
         nodes.into_iter().for_each(|n| n.mesh.close());
     }
 
-    /// A direct route that goes silent (the decider's route points at a dead address) is
+    /// A direct route that goes silent in both directions is
     /// re-punched after 3 s and moved to the relay after 5 s on both sides; traffic resumes.
     #[test]
     #[ignore]
     fn mesh_live_dead_direct_route_falls_back_to_relay() {
         let mut nodes = live_room(1, false);
         assert!(nodes.iter().all(|n| n.routes.values().all(|k| *k == RouteKind::Direct)));
-        // Kill the direct path both ways and forget the candidates, so re-punching cannot heal
-        // it by roaming back to a live address (that path has its own unit test).
-        let ids: Vec<PeerId> = nodes.iter().map(|n| n.me.unwrap()).collect();
-        let dead = Route::Udp(SocketAddr::from(([127, 0, 0, 1], 9)));
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let peer = ids[1 - i];
-            n.mesh.transport.set_route(peer, dead);
-            n.mesh.routes.insert(peer, dead);
-            if let Some(st) = n.mesh.peers.get_mut(&peer) {
-                st.cands.clear();
-            }
+        for n in &mut nodes {
+            n.mesh.transport.drop_incoming_udp = true;
         }
         let started = Instant::now();
         pump_until(&mut nodes, 15, "relay fallback", |ns| {
@@ -1719,23 +1840,19 @@ mod tests {
         let mut nodes = live_room(1, false);
         assert!(nodes.iter().all(|n| n.routes.values().all(|k| *k == RouteKind::Direct)));
         let ids: Vec<PeerId> = nodes.iter().map(|n| n.me.unwrap()).collect();
-        let dead = Route::Udp(SocketAddr::from(([127, 0, 0, 1], 9)));
-        let mut saved = Vec::new();
-        for (i, n) in nodes.iter_mut().enumerate() {
-            let peer = ids[1 - i];
+        for n in &mut nodes {
             n.mesh.in_game = true;
-            n.mesh.transport.set_route(peer, dead);
-            n.mesh.routes.insert(peer, dead);
-            let st = n.mesh.peers.get_mut(&peer).unwrap();
-            saved.push(std::mem::take(&mut st.cands));
         }
+        // Drop at the receiver rather than replacing route tables: a late pairing
+        // punch or candidate announcement must not be able to heal the outage.
+        // Leave the reverse path live so only the higher id can detect the loss.
+        let receiver = usize::from(ids[1] > ids[0]);
+        nodes[receiver].mesh.transport.drop_incoming_udp = true;
         pump_until(&mut nodes, 15, "relay fallback", |ns| {
             ns.iter().all(|n| n.routes.values().all(|k| *k == RouteKind::Relay))
         });
-        // The path works again: the peers' candidates lead to their live sockets.
-        for (i, n) in nodes.iter_mut().enumerate() {
-            n.mesh.peers.get_mut(&ids[1 - i]).unwrap().cands = saved[i].clone();
-        }
+        exchange_until(&mut nodes, 10);
+        nodes[receiver].mesh.transport.drop_incoming_udp = false;
         pump_until(&mut nodes, 30, "return to direct", |ns| {
             ns.iter().all(|n| n.routes.values().all(|k| *k == RouteKind::Direct))
         });
@@ -2017,19 +2134,70 @@ mod tests {
     }
 
     #[test]
-    fn link_higher_id_mirrors_but_waits_for_route() {
+    fn link_one_way_loss_mirrors_the_broken_direction_then_both_fall_back() {
         let b = local_sock();
-        let mut a = fake_room(PeerId(2), PeerId(1), b.local_addr().unwrap(), 0xB0B);
-        a.silent_for(PeerId(1), 3100);
+        let addr = b.local_addr().unwrap();
+        let (lo, hi) = (PeerId(1), PeerId(2));
+        let mut sender = fake_room(lo, hi, addr, 0xB0B);
+        let mut receiver = fake_room(hi, lo, sender.addr, 0xA11CE);
+        let pkt = Packet::Ggrs(b"x").to_vec();
+
+        // Only hi stops hearing game packets. Its re-punch reaches lo.
+        receiver.silent_for(lo, 1100);
+        receiver.poll();
+        sender.link.mesh.on_punch(Source::Udp(addr), 0xBAD, hi, lo);
+        sender.link.mesh.send(hi, &pkt);
+        assert!(sender.drain().0.is_empty());
+        sender.link.mesh.on_punch(Source::Udp(addr), 0xB0B, hi, lo);
+        sender.link.mesh.send(hi, &pkt);
+        assert_eq!(sender.drain().0, [hi]);
+        sender.link.mesh.peers.get_mut(&hi).unwrap().peer_repunch = Some(Instant::now() - GAME_MIRROR_AFTER);
+        sender.link.mesh.send(hi, &pkt);
+        assert!(sender.drain().0.is_empty(), "a single punch cannot latch mirroring");
+
+        receiver.silent_for(lo, 3100);
+        receiver.poll();
+        assert_eq!(receiver.link.route_kind(lo), Some(RouteKind::Relay));
+        let routes = route_texts(&receiver.drain().1, "relay");
+        assert_eq!(routes, [json!({"t":"route","to":lo.0,"mode":"relay"})]);
+        sender.link.mesh.on_server(&json!({"t":"route","from":hi.0,"mode":"relay"}));
+        assert_eq!(sender.link.route_kind(hi), Some(RouteKind::Relay));
+    }
+
+    #[test]
+    fn link_probe_replies_cannot_hold_an_unconfirmed_return_open() {
+        let b = local_sock();
+        let addr = b.local_addr().unwrap();
+        let peer = PeerId(1);
+        let mut a = fake_room(PeerId(0), peer, addr, 0xB0B);
+        a.link.mesh.switch_to_relay(peer);
+        a.link.mesh.switch_to_direct(peer, addr);
+        a.silent_for(peer, 3100);
+        b.send_to(&Packet::PunchAck { token: 0xB0B, from: 1, to: 0 }.to_vec(), a.addr).unwrap();
+        // FIFO marker: wait until the mesh has processed the preceding ACK.
+        b.send_to(&Packet::Punch { token: 0xB0B, from: 1, to: 0 }.to_vec(), a.addr).unwrap();
+        wait_for(|| {
+            a.link.mesh.poll_packets();
+            a.link.mesh.peers[&peer].seen_from
+        }).expect("peer probe received");
         a.poll();
-        a.link.mesh.send(PeerId(1), &Packet::Keepalive.to_vec());
-        let (bins, texts) = a.drain();
-        assert_eq!(bins, vec![PeerId(1)]);
-        assert!(texts.is_empty(), "only the lower id decides: {texts:?}");
-        assert_eq!(a.link.route_kind(PeerId(1)), Some(RouteKind::Direct));
-        a.text.send(json!({"t": "route", "from": 1, "mode": "relay"}).to_string()).unwrap();
+        assert_eq!(a.link.route_kind(peer), Some(RouteKind::Relay));
+        assert_eq!(a.link.mesh.peers[&peer].fallbacks, 2);
+    }
+
+    #[test]
+    fn link_alternating_probe_addresses_cannot_postpone_fallback() {
+        let old = local_sock();
+        let new = local_sock();
+        let peer = PeerId(1);
+        let mut a = fake_room(PeerId(0), peer, old.local_addr().unwrap(), 0xB0B);
+        a.silent_for(peer, 3100);
+        let moved = new.local_addr().unwrap();
+        a.link.mesh.on_punch(Source::Udp(moved), 0xB0B, peer, PeerId(0));
+        a.link.mesh.on_punch(Source::Udp(old.local_addr().unwrap()), 0xB0B, peer, PeerId(0));
+        assert_eq!(a.link.mesh.routes[&peer], Route::Udp(moved));
         a.poll();
-        assert_eq!(a.link.route_kind(PeerId(1)), Some(RouteKind::Relay));
+        assert_eq!(a.link.route_kind(peer), Some(RouteKind::Relay));
     }
 
     #[test]
@@ -2085,6 +2253,26 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         a.poll();
         assert_eq!(a.link.route_kind(PeerId(1)), Some(RouteKind::Relay));
+    }
+
+    #[test]
+    fn link_multiple_live_candidates_do_not_reset_the_return_streak() {
+        let sockets = [local_sock(), local_sock()];
+        let [first, second] = sockets.each_ref().map(|s| s.local_addr().unwrap());
+        let peer = PeerId(1);
+        let mut a = fake_room(PeerId(0), peer, first, 0xB0B);
+        a.link.mesh.switch_to_relay(peer);
+        a.fell_back_for(peer, 5100);
+        for _ in 0..RETURN_ACKS {
+            for t in &mut a.link.mesh.peers.get_mut(&peer).unwrap().probe_acks {
+                *t -= RETURN_PROBE_EVERY;
+            }
+            for addr in [first, second] {
+                a.link.mesh.on_punch_ack(Source::Udp(addr), 0xB0B, peer, PeerId(0));
+            }
+            a.poll();
+        }
+        assert_eq!(a.link.mesh.routes[&peer], Route::Udp(first));
     }
 
     #[test]
